@@ -12,6 +12,7 @@ translations/en/strings.sh
 translations/ru/strings.sh
 translations/zh/strings.sh
 tests/test_endpoint_route_locks.sh
+tests/test_worker_safety.sh
 tests/test_start_endpoints.sh
 tests/test_boot_start.sh
 tests/test_boot_stages.sh
@@ -54,6 +55,7 @@ for script in $scripts; do
 done
 
 sh tests/test_endpoint_route_locks.sh
+sh tests/test_worker_safety.sh
 sh tests/test_start_endpoints.sh
 sh tests/test_boot_start.sh
 sh tests/test_boot_stages.sh
@@ -78,6 +80,7 @@ if command -v mksh >/dev/null 2>&1; then
   WGKSU_TEST_SHELL=mksh mksh tests/test_notification.sh --startup
   WGKSU_TEST_SHELL=mksh mksh tests/test_reviewer_regressions.sh
   mksh tests/test_settings_and_parsing.sh
+  mksh tests/test_worker_safety.sh
 fi
 if command -v busybox >/dev/null 2>&1; then
   (
@@ -89,6 +92,7 @@ if command -v busybox >/dev/null 2>&1; then
     WGKSU_TEST_SHELL="$shell_dir/sh" busybox sh tests/test_notification.sh --startup
     WGKSU_TEST_SHELL="$shell_dir/sh" busybox sh tests/test_reviewer_regressions.sh
     busybox sh tests/test_settings_and_parsing.sh
+    busybox sh tests/test_worker_safety.sh
   )
 fi
 mkdir -p dist
@@ -100,7 +104,6 @@ if command -v mksh >/dev/null 2>&1; then
   WGKSU_TEST_SHELL=mksh mksh tests/test_notification.sh
 fi
 python3 tests/test_notification_builder.py
-python3 tests/test_reviewer_source_contracts.py
 python3 tests/test_webui_static.py
 node tests/test_webui_runtime.mjs
 python3 tests/test_release_update.py

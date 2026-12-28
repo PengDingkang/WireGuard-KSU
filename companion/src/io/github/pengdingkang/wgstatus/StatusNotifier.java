@@ -62,7 +62,7 @@ public final class StatusNotifier {
     }
 
     public static void saveState(Context ctx, String state, String iface, String ip4, String ip6,
-                                 String mtu, String dns, String net, String blocked) {
+                                 String mtu, String dns, String net, String blocked, boolean actions) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         sp.edit()
                 .putString("state", nonNull(state))
@@ -73,20 +73,8 @@ public final class StatusNotifier {
                 .putString("dns", nonNull(dns))
                 .putString("net", nonNull(net))
                 .putString("blocked", nonNull(blocked))
+                .putString("actions", actions ? "1" : "0")
                 .apply();
-    }
-
-    public static void postTransition(Context ctx, boolean starting) {
-        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        post(ctx,
-                starting ? "starting" : "stopping",
-                sp.getString("iface", "wg0"),
-                sp.getString("ip4", ""),
-                sp.getString("ip6", ""),
-                sp.getString("mtu", ""),
-                sp.getString("dns", ""),
-                sp.getString("net", ""),
-                "");
     }
 
     public static void cancel(Context ctx) {
@@ -119,7 +107,8 @@ public final class StatusNotifier {
                 sp.getString("mtu", ""),
                 sp.getString("dns", ""),
                 sp.getString("net", ""),
-                sp.getString("blocked", "")) != 0;
+                sp.getString("blocked", ""),
+                !"0".equals(sp.getString("actions", "1"))) != 0;
     }
 
     private static int notificationAccess(Context ctx, NotificationManager nm) {
@@ -150,7 +139,7 @@ public final class StatusNotifier {
      * @return a delivery or access result, or 0 for a transient service failure.
      */
     public static int post(Context ctx, String state, String iface, String ip4, String ip6,
-                           String mtu, String dns, String net, String blocked) {
+                           String mtu, String dns, String net, String blocked, boolean actions) {
         try {
             File dir = ctx.getFilesDir();
             if (!dir.exists()) dir.mkdirs();
@@ -252,11 +241,12 @@ public final class StatusNotifier {
             }
         }
 
-        Intent panelIntent = new Intent(ctx, OpenPanelActivity.class);
-        panelIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent panelPi = PendingIntent.getActivity(
-                ctx, 10, panelIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        if (!actions) {
+            shortText = isZh ? "缺少 inotifyd，通知按钮不可用" : (isRu
+                    ? "Кнопки недоступны: нет inotifyd" : "Actions unavailable: inotifyd missing");
+            if (big.length() > 0) big.append('\n');
+            big.append(shortText);
+        }
 
         // Android 14+ lets users swipe away ongoing notifications of apps
         // without a foreground service. Get a callback so an active tunnel's
@@ -301,7 +291,7 @@ public final class StatusNotifier {
             builder.setStyle(new Notification.BigTextStyle().bigText(big.toString()));
         }
 
-        if (!busy) {
+        if (actions && !busy) {
             Intent toggleIntent = new Intent(ctx, ActionReceiver.class);
             String toggleLabel;
             int reqCode;
@@ -324,8 +314,15 @@ public final class StatusNotifier {
             builder.addAction(action(toggleLabel, togglePi));
         }
 
-        String panelLabel = isZh ? "控制面板" : (isRu ? "Панель" : "Control Panel");
-        builder.addAction(action(panelLabel, panelPi));
+        if (actions) {
+            Intent panelIntent = new Intent(ctx, OpenPanelActivity.class);
+            panelIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent panelPi = PendingIntent.getActivity(
+                    ctx, 10, panelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            String panelLabel = isZh ? "控制面板" : (isRu ? "Панель" : "Control Panel");
+            builder.addAction(action(panelLabel, panelPi));
+        }
 
         try {
             nm.notify(NOTIF_ID, builder.build());
@@ -377,10 +374,10 @@ public final class StatusNotifier {
             }
             return;
         }
-        // IMPORTANCE_LOW is minimized by some SystemUI builds, which hides the
-        // status bar icon. Stay quiet through the sound/vibration settings.
+        // Keep the persistent VPN status quiet; DEFAULT causes the first post
+        // after installation to alert on many OEM SystemUI builds.
         NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID, name, NotificationManager.IMPORTANCE_DEFAULT);
+                CHANNEL_ID, name, NotificationManager.IMPORTANCE_LOW);
         ch.setSound(null, null);
         ch.enableVibration(false);
         ch.enableLights(false);

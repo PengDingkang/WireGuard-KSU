@@ -37,7 +37,10 @@ case "$cmd" in
   set) : ;;
   show)
     if [ "${1:-}" = "interfaces" ]; then
-      for f in "$state/ifaces"/*.up; do [ -f "$f" ] && basename "$f" .up; done
+      for f in "$state/ifaces"/*.exists; do
+        [ -f "$f" ] || continue
+        [ -f "${f%.exists}.foreign" ] || basename "$f" .exists
+      done
       exit 0
     fi
     case "${2:-}" in
@@ -118,7 +121,9 @@ case "$obj" in
         elif [ "${1:-}" = "table" ] && [ "${2:-}" = "main" ]; then
           shift 2
           [ -f "$mf" ] || exit 0
-          [ -n "${1:-}" ] && grep -E "^(${1}|${1%/*}) " "$mf" || cat "$mf"
+          if [ -n "${1:-}" ]; then
+            awk -v p="$1" -v bare="${1%/*}" '$1==p || $1==bare' "$mf"
+          else cat "$mf"; fi
         fi
         ;;
       replace|add)
@@ -147,9 +152,10 @@ case "$obj" in
         ;;
       add|del)
         case "$*" in
+          'from all iif '*" lookup main pref 1"|'from all fwmark 0x0/0x20000 iif lo lookup main pref 1'|'from all to '*' iif '*' lookup main pref 1')
+            row=$(printf '1:\t%s' "${*% pref 1}" | sed 's|/32 iif| iif|;s|/128 iif| iif|') ;;
           'from all lookup main pref 1') row=$(printf '1:\tfrom all lookup main') ;;
           'from all fwmark 0x0/0x20000 lookup main pref 1') row=$(printf '1:\tfrom all fwmark 0x0/0x20000 lookup main') ;;
-          'from all to '*'/128 lookup main pref 1') row=$(printf '1:\tfrom all to %s lookup main' "${4%/128}") ;;
           'from all to '*' lookup main pref 1') row=$(printf '1:\tfrom all to %s lookup main' "$4") ;;
           'pref 0 to '*' lookup 97')
             row=$(printf '0:\tfrom all to %s lookup local_network' "$4") ;;
@@ -226,6 +232,8 @@ run_wgksu() {
 }
 
 echo "1. Dual-stack DNS = 10.10.10.1, fd42::1 installs v4+v6 DNAT, SNAT, DNS host routes, DoT guard, and flushes netd cache"
+printf '1:\tfrom all to fd42::9 lookup main\n1:\tfrom all to fd42::1 iif lo lookup main\n' > "$test_tmp/foreign.rules"
+cp "$test_tmp/foreign.rules" "$test_state/rules6"
 cat > "$test_data/wg0.conf" <<'EOF'
 [Interface]
 PrivateKey = priv0
@@ -305,7 +313,8 @@ for f in 4 6; do
   : > "$test_state/ipt$f.filter"
 done
 [ "$(cat "$test_state/rules4")" = "$existing_rule" ] || fail "deleted Android's return policy or left stale IPv4 rules"
-[ ! -s "$test_state/rules6" ] || fail "left IPv6 policy rules: $(cat "$test_state/rules6")"
+cmp -s "$test_state/rules6" "$test_tmp/foreign.rules" || fail "changed foreign IPv6 policy rules: $(cat "$test_state/rules6")"
+: > "$test_state/rules6"
 : > "$test_state/rules4"
 [ ! -s "$test_state/ipt4.nat" ] || fail "leftover IPv4 nat rules after stop: $(cat "$test_state/ipt4.nat")"
 [ ! -s "$test_state/ipt6.nat" ] || fail "leftover IPv6 nat rules after stop: $(cat "$test_state/ipt6.nat")"
@@ -734,5 +743,64 @@ for depth in periodic 0 1; do
   esac
 done
 run_wgksu stop wg0 >/dev/null
+
+echo "32. Acknowledged but truncated restore keeps the original DNS, including OEM additions"
+cat > "$test_state/dumpsys.connectivity" <<'EOF'
+Active default network: 100
+NetworkAgentInfo{network{100} lp{InterfaceName: wlan0 DnsAddresses: [ /192.168.1.1 ] Domains: null MTU: 1500} nc{[ Transports: WIFI Capabilities: INTERNET&NOT_VPN ]}}
+EOF
+cat > "$test_state/dumpsys.dnsresolver" <<'EOF'
+NetId: 100
+  DNS servers:
+    192.168.1.1 <no data>
+    114.114.114.114 <no data>
+  Interface names: [wlan0]
+EOF
+run_wgksu start wg0 >/dev/null
+if WGKSU_TEST_RESOLVER_KEEPS=1 run_wgksu stop wg0 >/dev/null; then fail "accepted truncated DNS restore"; fi
+[ -s "$test_data/underlay_dns.injected" ] || fail "lost OEM resolver backup"
+run_wgksu recover-dns >/dev/null
+[ "$(resolver_servers)" = 192.168.1.1,114.114.114.114 ] || fail "OEM resolver lost"
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "verified restore retained its backup"
+
+echo "33. A new DHCP lease supersedes the original LinkProperties"
+run_wgksu start wg0 >/dev/null
+sed -i 's|/192.168.1.1|/192.168.9.1|' "$test_state/dumpsys.connectivity"
+run_wgksu stop wg0 >/dev/null
+[ "$(resolver_servers)" = 192.168.9.1 ] || fail "overwrote the new lease"
+
+echo "34. An unrelated start does not reinstall or depend on another tunnel's DNS"
+run_wgksu start wg0 >/dev/null
+cp "$test_data/wg0.conf" "$test_data/wg1.conf"
+echo '10.33.0.0/24' > "$test_state/allowed"
+: > "$test_state/service.log"
+WGKSU_TEST_SETCFG_FAIL=1 run_wgksu start wg1 >/dev/null || fail "unrelated start blocked by strict DNS"
+if grep -q 'dnsresolver 3 ' "$test_state/service.log"; then fail "unrelated start changed the resolver"; fi
+grep -qx IFACE=wg0 "$test_data/run/dns-active" || fail "lost original owner"
+rm "$test_state/allowed"
+run_wgksu stop wg1 >/dev/null
+rm "$test_data/wg1.conf"
+
+echo "35. Recover a killed start with an UP link but no complete tunnel"
+cat /proc/sys/kernel/random/boot_id > "$test_data/.starting.wg0"
+: > "$test_data/.dns-pending"
+rm "$test_data/run/dns-active"
+run_wgksu recover-dns >/dev/null
+[ ! -e "$test_state/ifaces/wg0.exists" ] || fail "left an interrupted WireGuard link"
+if [ -e "$test_data/.starting.wg0" ] || [ -e "$test_data/.dns-pending" ]; then fail "left stale transaction markers"; fi
+if grep -q WGKSU_DNS "$test_state/ipt4.filter"; then fail "left strict DNS without a tunnel"; fi
+[ "$(resolver_servers)" = 192.168.9.1 ] || fail "failed to recover the physical resolver"
+
+echo "36. A DNS host route cannot displace another tunnel's host route"
+echo '10.10.10.1/32 dev foreign0' > "$test_state/routes4.main"
+if run_wgksu start wg0 >/dev/null 2>&1; then fail "displaced another tunnel's /32"; fi
+grep -Fxq '10.10.10.1/32 dev foreign0' "$test_state/routes4.main" || fail "lost foreign host route"
+
+echo "37. An interrupted-start marker does not remove an unrelated non-WireGuard interface"
+touch "$test_state/ifaces/tun0.exists" "$test_state/ifaces/tun0.up" "$test_state/ifaces/tun0.foreign"
+cat /proc/sys/kernel/random/boot_id > "$test_data/.starting.tun0"
+run_wgksu recover-dns >/dev/null
+if [ ! -f "$test_state/ifaces/tun0.exists" ] || [ ! -f "$test_state/ifaces/tun0.up" ]; then fail "removed unrelated interface"; fi
+[ ! -e "$test_data/.starting.tun0" ] || fail "kept a stale non-WireGuard marker"
 
 echo "all global tunnel DNS redirect tests passed"

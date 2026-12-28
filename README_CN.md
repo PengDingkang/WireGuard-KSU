@@ -140,6 +140,8 @@ KernelSU 下只有检测到已启用、未标记移除且提供 `metamount.sh` �
 锁屏上只显示隧道是否已连接，不显示地址、DNS 服务器和网络名称。Android 12 及以上版本中，
 使用通知按钮需要先解锁设备。点按“停止”只会暂停当时正在运行的隧道的 Auto-Tunnel。
 
+通知按钮依赖 BusyBox 或 Android 的 `inotifyd`。缺少它时无法开启通知；升级前已开启通知的设备只显示状态。
+
 切换 Wi-Fi/移动数据后，可在 Root shell 中检查：
 
 ```sh
@@ -152,6 +154,12 @@ KernelSU 下只有检测到已启用、未标记移除且提供 `metamount.sh` �
 例如 Peer 的当前 IPv4 Endpoint 为 `198.51.100.10:51820`，可用
 `ip -4 route show table main 198.51.100.10/32` 查看对应路由的 `dev`。
 `/data/adb/wireguard/wgksu notification sync` 仅重新读取状态并刷新通知。
+
+### WebUI 隐私遮罩
+
+默认遮罩配置预览和日志里的密钥、Wi-Fi 名称、域名及公网 IP 的部分字段。临时显示 30 秒只影响当前区域，
+设置中的遮罩开关会保存在本机。编辑器和磁盘文件仍使用明文。内网地址、端口及部分自由文本仍然可见，
+分享截图或日志前请先检查。
 
 ### 日志
 
@@ -195,8 +203,9 @@ PersistentKeepalive = 25
 不执行 wg-quick 的 `PreUp`、`PostUp`、`PreDown`、`PostDown` 钩子，也不实现
 `Table`、`SaveConfig` 选项；不要依赖这些选项完成额外的网络设置。
 
-如果 `AllowedIPs` 包含手机当前所在的局域网（例如远端是 `192.168.1.0/24`，当前 Wi-Fi 也是这个
-网段），本地网络保持可用，模块会跳过这一条路由并在日志中给出警告，隧道的其余部分正常启动。
+如果 `AllowedIPs` 中的网段与手机当前连接的局域网相同（例如都是 `192.168.1.0/24`），
+模块会将隧道路由的 metric 设为 2000，优先使用本地路由。断开局域网后，隧道路由自动接管。
+编辑 `Address` 后需重启隧道才能生效。
 
 ### 严格 DNS
 
@@ -210,8 +219,8 @@ PersistentKeepalive = 25
   TCP/UDP 853（DoT/DoQ）会被拒绝。只配置了 IPv4 服务器时，通过 IPv6 发出的 DNS 查询会被拒绝，
   反之亦然。AAAA 解析结果不受影响。
 - 只有 Android 私人 DNS 设为指定主机名时才会将其关闭，“自动”模式保持不变。
-- 本机回环、组播和其他 VPN 接口（`tun*`）不受限制，因此本地 DNS 模块、mDNS（投屏、打印机）
-  和 VPN 应用可以继续使用。
+- 防火墙规则豁免本机回环、组播和名称以 `tun` 开头的接口。并非所有 VPN 都使用这类接口名。
+  即使接口名是 `tun0`，当系统解析器变更或隧道 DNS 不可达时，其他 VPN 应用的 DNS 仍可能失效。
 
 要求：最多 4 个服务器；隧道有相同地址族的 `Address`；服务器包含在 `AllowedIPs` 内；Peer 的
 Endpoint 不使用 UDP 53 或 853 端口。`DNS =` 中的域名属于搜索域，会被忽略并记录警告。设置失败时
@@ -338,3 +347,4 @@ SHA-256，从包内 `module.prop` 生成元数据，最后更新默认分支的 
 本项目（模块脚本、WebUI）采用 [MIT License](LICENSE)。
 
 `wg` 工具由 CI 从 [wireguard-tools](https://git.zx2c4.com/wireguard-tools) 编译，受 [GPL-2.0](https://git.zx2c4.com/wireguard-tools/about/) 约束。
+该工具静态链接 glibc，版本和 LGPL-2.1 许可证全文见安装包内的 `third-party-notices.txt`。

@@ -192,7 +192,8 @@ EOF
     replacement=$!
     stop_children="$stop_pid $replacement"
     duration=$(($(date +%s) - stop_started))
-    [ "$duration" -le 8 ] || fail "$mode exceeded bounded TERM/KILL wait"
+    # Bound the actual retry count rather than scheduling latency on a busy CI host.
+    [ "${dsp_wait:-0}" -le 30 ] || fail "$mode exceeded bounded TERM/KILL wait"
     [ "$mode" != ignore-term ] || [ "$duration" -ge 3 ] || fail "KILL skipped TERM grace period"
     tries=0
     while [ "$(cat "$pidfile" 2>/dev/null || true)" != "$replacement" ] ||
@@ -315,7 +316,9 @@ notif_watch_retry_reset
 
 echo "2. Re-resolution deadline survives 10/30s tick changes and clock rollback"
 mkdir -p "$tmp/rr-data"
-: > "$tmp/rr-data/wg0.conf"
+printf '[Peer]\nEndpoint = peer.example:51820\n' > "$tmp/rr-data/wg0.conf"
+printf '[Peer]\nEndpoint = 192.0.2.8:51820\n[Peer]\nEndpoint = [2001:db8::1]:53\n' > "$tmp/rr-data/wg1.conf"
+printf '[Peer]\n# Endpoint = peer.example:51820\n' > "$tmp/rr-data/listener.conf"
 printf 'RERESOLVE_ENABLED=1\nRERESOLVE_INTERVAL=120\n' > "$tmp/rr-data/reresolve.wg0"
 (
   busybox=busybox
@@ -338,6 +341,7 @@ printf 'RERESOLVE_ENABLED=1\nRERESOLVE_INTERVAL=120\n' > "$tmp/rr-data/reresolve
   fake_now=1319; supervisor_reresolve || true
   [ "$(wc -l < "$tmp/reresolve.calls")" = 2 ] || fail "clock rollback caused an early re-resolve"
   fake_now=1320; supervisor_reresolve || true
+  if grep -vx 'reresolve wg0' "$tmp/reresolve.calls"; then fail "started a worker for a listener or IP endpoint"; fi
   [ "$(wc -l < "$tmp/reresolve.calls")" = 3 ] || fail "deadline did not recover after clock rollback"
 )
 

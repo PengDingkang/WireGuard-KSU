@@ -113,6 +113,15 @@ WGKSU_TEST_SETTINGS_LOCALE=es-ES \
   fail "unsupported locale did not fall back to English"
 
 printf '[Interface]\n' > "$test_data/wg0.conf"
+cat > "$test_data/wg" <<'EOF'
+#!/bin/sh
+case "$*" in
+  'show interfaces') echo wg0 ;;
+  'show wg0') : ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 755 "$test_data/wg"
 WGKSU_TEST_SETTINGS_LOCALE=ru-RU run_status
 [ "$(cat "$description_file")" = "✅ Работает | wg0: 10.8.0.2" ] ||
   fail "Russian running description did not include the interface address"
@@ -163,6 +172,13 @@ stay_output=$(WGKSU_TEST_SETTINGS_LOCALE=ru-RU run_wgksu stay-awake status wg0 2
 case "$stay_output" in
   *"не гасить связь wg0: 0"* ) ;;
   *) fail "numeric stay-awake command output changed" ;;
+esac
+
+mv "$test_module/translations/zh" "$test_tmp/zh"
+if msg=$(WGKSU_TEST_SETTINGS_LOCALE=zh-CN run_wgksu start missing 2>&1); then fail "started a missing config"; fi
+case "$msg" in
+  *"ERROR: config not found: $test_data/missing.conf"*) ;;
+  *) fail "no English fallback while upgrading a module without zh: $msg" ;;
 esac
 
 echo "localized module description tests passed"

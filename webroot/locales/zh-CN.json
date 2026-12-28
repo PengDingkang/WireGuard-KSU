@@ -204,6 +204,7 @@
   "btnCreate": "创建并编辑",
   "invalidInterfaceName": "接口名称无效（需 1–15 位字母、数字、_、- 或 .）",
   "ifaceAlreadyExists": "接口 {name} 已存在",
+  "interfaceInUse": "接口名称 {name} 已被其他网络链路占用",
   "modalDeleteTitle": "删除配置",
   "deleteConfirm": "确定要删除 {name}.conf 吗？此操作会停止该接口并清理对应规则，无法恢复。",
   "deletedToast": "已删除 {name}",

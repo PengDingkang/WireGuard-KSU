@@ -84,7 +84,7 @@ settings="notification reresolve.wg0 strictdns.wg0 sharetether.wg0 autostart.wg0
 runtime=".boot_autostart.lock .boot_autostart.done .autotunnel_wake.pid .autotunnel_wake.pid.tmp.45
 .reresolve_last.wg0 .companion_install_retry .companion_install_failure_logged .companion_install.lock
 .companion_pending.apk .companion_pending.apk.tmp.46 .companion_ver .notification_state .notification_blocked
-.notification_blocked_retry .notif_start_err.47 .notif-events.48 .dns-pending .starting.wg0
+.notification_blocked_retry .notif_start_err.47 .notif-events.48 .dns-pending .starting.wg0 .wg_wg0.Abc123 .wg_wg0.Abc123.raw .wg_wg0.Abc123.added
 tether.active tether.rules tether.4.filter tether.4.nat tether.6.filter wg wgksu-policy tether-check.sh"
 for name in $configs $settings $runtime run/dns.wg0 run/autotunnel.pid; do echo 12345 > "$data/$name"; done
 mkdir "$data/run/autotunnel.pid.claim.lock"
@@ -144,7 +144,8 @@ echo "On a live system the tunnels are stopped first"
 reset
 echo 1 > "$tmp/booted"
 run_uninstall
-[ "$(grep '^wgksu' "$tmp/calls")" = 'wgksu stop
+[ "$(grep '^wgksu' "$tmp/calls")" = 'wgksu stop-workers
+wgksu stop
 wgksu recover-dns
 wgksu recover-tether' ] || fail "did not stop the running module"
 expect_restored

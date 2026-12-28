@@ -11,6 +11,8 @@ wg_data=/data/adb/wireguard
 
 # Some managers may also run this on a live system.
 if [ "$(getprop sys.boot_completed 2>/dev/null)" = 1 ] && [ -f "$wg_data/wgksu" ]; then
+  # Quiesce Auto-Tunnel and button handlers before stopping tunnels.
+  sh "$wg_data/wgksu" stop-workers >/dev/null 2>&1
   WGKSU_NO_DAEMON=1 WGKSU_NO_NOTIF=1 sh "$wg_data/wgksu" stop >/dev/null 2>&1
   sh "$wg_data/wgksu" recover-dns >/dev/null 2>&1
   sh "$wg_data/wgksu" recover-tether >/dev/null 2>&1
@@ -26,7 +28,8 @@ rm -f "$wg_data/.boot_autostart.lock" "$wg_data/.boot_autostart.done" \
 rm -f "$wg_data"/.autotunnel_wake.pid* "$wg_data"/.reresolve_last.* "$wg_data"/.notif_start_err.* \
   "$wg_data"/.notification_state.tmp.* "$wg_data"/.notification_blocked* "$wg_data"/.notif-events.* \
   "$wg_data"/.companion_install* "$wg_data"/.companion_pending.apk.tmp.* "$wg_data"/.starting.* \
-  "$wg_data"/.allowed-route-errors.* "$wg_data"/.endpoint-dns-*
+  "$wg_data"/.allowed-route-errors.* "$wg_data"/.endpoint-dns-* \
+  "$wg_data"/.wg_*.?????? "$wg_data"/.wg_*.??????.raw "$wg_data"/.wg_*.??????.added
 rm -f "$wg_data/wg" "$wg_data/wgksu" "$wg_data/wgksu-policy" "$wg_data/tether-check.sh"
 
 # This job must not depend on any module file. Backups are only deleted once

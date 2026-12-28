@@ -1889,10 +1889,13 @@ await step('error-toast-redacts-keys-and-endpoints', async () => {
 await step('ssid-html-is-escaped-and-saved-raw', async () => {
   await ensureMasked();
   await goTab('auto');
-  const payload = '"><img src=x onerror=window.__XSS_RAN__=1>';
+  const payload = '  "><img src=x onerror=window.__XSS_RAN__=1>  ';
+  await evalJS(`document.getElementById('tempRevealBtn').click()`);
   await evalJS(`(() => {
     const input = document.getElementById('ssidInput');
     input.value = ${JSON.stringify(payload)};
+    input.focus();
+    document.getElementById('tempRevealBtn').click();
     document.getElementById('addSsidBtn').click();
   })()`);
   await sleep(100);
@@ -4477,7 +4480,7 @@ await step('redaction-policy-vm-vectors-idempotency', async () => {
       wgDump: { peerOrder: [K.peer1Pub], peers: {} },
       wgShow: { peers: [] },
       net: { wifiSsid: S.ssidNow },
-      autoSsids: [S.ssidHome, 'C5', '家', '猫'],
+      autoSsids: [S.ssidHome, 'C5', '家', '猫', 'Peer', 'main', 'wg0'],
       dnsStatus: { dns4: '10.1.1.1', dns6: '', servers: ['10.1.1.1'] }
     },
     autoDraft: { iface: 'wg0', ssids: [S.ssidHome, 'C5', 'Cafe (5G)+中国'] },
@@ -4499,6 +4502,8 @@ await step('redaction-policy-vm-vectors-idempotency', async () => {
   };
   vm.runInNewContext(blockCode + '\nthis.__api = { redactText, redactConfigText, maskIpValue, hasMaskMarker };', sandbox);
   const api = sandbox.__api;
+  if (api.hasMaskMarker('# • example [redacted]\nAddress = 10.0.0.1 # ● <redacted>') ||
+      !api.hasMaskMarker('PrivateKey = •••••••• # comment')) return 'mask guard misclassified a comment or a value';
   const MT = '••••••••';
   const MK = '••••••••••••';
 
@@ -4572,6 +4577,9 @@ await step('redaction-policy-vm-vectors-idempotency', async () => {
     { id: 'pkg-07', kind: 'text', input: 'io.github.otherproject.endpoint io.randomvendor.vpnhost me.unrelatedproject.vpnhost org.random.foo', expected: `${MT} ${MT} ${MT} ${MT}` },
 
     // SSID standalone known sources, labels, and #43 sentence punctuation rules.
+    { id: 'ssid-syntax', kind: 'text', input: '[Peer] route dev wg0 lookup main', expected: '[Peer] route dev wg0 lookup main' },
+    { id: 'ssid-syntax-wifi', kind: 'text', input: '(wifi:wg0)', expected: `(wifi:${MT})` },
+    { id: 'ssid-syntax-field', kind: 'text', input: 'WIFI_SSID=Peer', expected: `WIFI_SSID=${MT}` },
     { id: 'ssid-01', kind: 'text', input: `joined ${S.ssidNow} ok`, expected: `joined ${MT} ok` },
     { id: 'ssid-02', kind: 'text', input: `from ${S.ssidSaved} today`, expected: `from ${MT} today` },
     { id: 'ssid-03', kind: 'text', input: 'join C5 ok and Cafe (5G)+中国 here', expected: `join ${MT} ok and ${MT} here` },
@@ -5661,6 +5669,42 @@ await safetyStep('late-toggle-and-start-results-stay-with-their-interface', asyn
   await mockEval(`mock.release();`);
   await waitFor(`!document.querySelector('[data-ctrl="start"]')?.disabled`);
   return (hero.name === 'wg1' && hero.tag === 'Stopped' && hero.locked) || JSON.stringify(hero);
+});
+
+await safetyStep('create-refuses-existing-link-or-disk-config', async () => {
+  const name = 'wg9';
+  const mark = await execMark();
+  await evalJS(`document.querySelector('#ifaceBar [data-open-new]').click()`);
+  await waitFor(`document.getElementById('newIfaceModal').classList.contains('open')`);
+  await mockEval(`mock.networkLinks.add('${name}');`);
+  await evalJS(`document.getElementById('newIfaceName').value = '${name}'; document.getElementById('modalNewCreate').click()`);
+  const linkError = await waitToast();
+  if (!linkError.error || !linkError.text.includes(name) || !linkError.text.includes('already used')) return JSON.stringify(linkError);
+  await waitFor(`!document.getElementById('modalNewCreate').disabled`);
+  await mockEval(`mock.networkLinks.delete('${name}'); mock.files['${WG}/${name}.conf'] = 'externally-created';`);
+  await clearToast();
+  await evalJS(`document.getElementById('modalNewCreate').click()`);
+  const diskError = await waitToast();
+  if (!diskError.error || !diskError.text.includes(name) || !diskError.text.includes('already exists')) return JSON.stringify(diskError);
+  await waitFor(`!document.getElementById('modalNewCreate').disabled`);
+  // Replay the exact command against real files. The mock ip can introduce a
+  // new configuration between the existence check and the redirection.
+  const cmd = (await execSince(mark)).find((s) => s.includes(`if [ -e '${WG}/wg9.conf' ]`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wgksu-create-'));
+  try {
+    const file = path.join(dir, 'wg9.conf');
+    const run = (ip) => spawnSync('sh', ['-c', `ip() { [ "$*" = 'link show dev wg9' ] || exit 2; ${ip}; }\n${cmd.split(WG).join(dir)}`]);
+    if (run('return 0').status !== 18 || fs.existsSync(file)) return 'created a config for an existing link';
+    fs.writeFileSync(file, 'other');
+    if (run('return 1').status !== 17 || fs.readFileSync(file, 'utf8') !== 'other') return 'overwrote a config added externally';
+    fs.unlinkSync(file);
+    if (run(`printf other > '${file}'; return 1`).status === 0 || fs.readFileSync(file, 'utf8') !== 'other') return 'lost a race with another writer';
+    fs.unlinkSync(file);
+    if (run('return 1').status !== 0 || !fs.readFileSync(file, 'utf8').includes(K.genPriv)) return 'could not create a new config';
+    return (fs.statSync(file).mode & 0o777) === 0o600 || 'unsafe mode on new config';
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 await safetyStep('create-waits-for-its-own-snapshot', async () => {

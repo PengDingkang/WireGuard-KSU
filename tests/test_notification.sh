@@ -477,6 +477,11 @@ printf 'STRICT_DNS=1\n' > "$test_data/strictdns.wg0"
 run_wgksu start wg0 >/dev/null
 [ "$(run_wgksu notification status)" = "0" ] || fail "notifications should default to disabled"
 [ ! -f "$test_state/companion.installed" ] || fail "default-disabled notifications installed companion"
+if run_wgksu notification enable 2>"$test_tmp/enable-error"; then fail "enabled buttons without a listener"; fi
+grep -q inotifyd "$test_tmp/enable-error" || fail "missing listener was not explained"
+[ "$(run_wgksu notification status)" = 0 ] || fail "saved a broken notification setting"
+printf '#!/bin/sh\nexit 1\n' > "$test_bin/inotifyd"
+chmod 755 "$test_bin/inotifyd"
 # A failed installation must not leave a setting that claims to work.
 : > "$test_state/pm-unavailable"
 if run_wgksu notification enable 2>"$test_tmp/enable-error"; then fail "enable hid a failed installation"; fi
@@ -808,25 +813,25 @@ sleep() {
       printf 'none\n' > "$WGKSU_TEST_STATE/transport"
       : > "$WGKSU_TEST_STATE/dumpsys.log"
       ;;
-    9|10)
-      # netd can retain the old Wi-Fi rule and route during a disconnect.
-      # Nothing changed in the kernel: stay quiet until the slow sample.
-      expect_update unchanged
-      [ ! -s "$WGKSU_TEST_STATE/dumpsys.log" ] || { echo 'FAIL: stable idle signature caused early sampling' >&2; exit 1; }
-      ;;
-    7)
-      # With no tunnel/Auto-Tunnel, a five-minute status label refresh needs
-      # only one wakeup per 300 seconds, not five one-minute polls.
-      expect_update stopped ''
-      : > "$WGKSU_TEST_STATE/dumpsys.log"
-      ;;
-    8)
-      expect_update unchanged
-      [ -s "$WGKSU_TEST_STATE/dumpsys.log" ] || { echo 'FAIL: slow label refresh did not sample network state' >&2; exit 1; }
-      : > "$WGKSU_TEST_STATE/supervisor-complete"
-      exit 0
+    *)
+      # The link disappeared without a stop, so a final short DNS recovery
+      # sleep may precede the five-minute notification-only sleeps.
+      [ "$sup_tick" -le 10 ] || { echo 'FAIL: idle supervisor never backed off' >&2; exit 1; }
+      if [ "${previous_sleep:-}" != 300 ]; then
+        expect_update unchanged
+      elif [ -z "${sampled_none:-}" ]; then
+        expect_update stopped ''
+        sampled_none=1
+        : > "$WGKSU_TEST_STATE/dumpsys.log"
+      else
+        expect_update unchanged
+        [ -s "$WGKSU_TEST_STATE/dumpsys.log" ] || { echo 'FAIL: slow label refresh did not sample network state' >&2; exit 1; }
+        : > "$WGKSU_TEST_STATE/supervisor-complete"
+        exit 0
+      fi
       ;;
   esac
+  previous_sleep=$1
 }
 EOF
 awk '$0 == "case \"$1\" in" { print "supervisor_wait() { sleep \"$1\"; }" } { print }' "$test_wgksu" >> "$supervisor_runner"
@@ -1055,7 +1060,10 @@ echo "5d. A missing receiver invalidates the cached companion check"
   [ "$notif_companion_ready" = 1 ] || fail "recovered delivery did not cache readiness"
 )
 
-echo "5e. Without inotifyd, action watcher is not launched; supervisor owns action requests"
+echo "5e. Without inotifyd, upgrades have a status-only notification"
+rm -f "$test_bin/inotifyd"
+run_wgksu notification sync
+tail -1 "$test_state/am.log" | grep -q -- '--es actions 0' || fail "kept dead actions without inotifyd"
 rm -f "$test_data/run/notifwatch.pid"
 timeout 5 "$test_shell" "$test_wgksu" notif-watch || fail "watcher should exit when inotifyd is unavailable"
 [ ! -e "$test_data/run/notifwatch.pid" ] || fail "poll-only action watcher was launched without inotifyd"
@@ -1145,6 +1153,8 @@ PATH="$test_bin:$PATH" WGKSU_SELF="$test_wgksu" WGKSU_NO_DAEMON=1 \
 [ "$(cat "$test_data/run/notifwatch.pid")" = "$notif_daemon_pid" ] || fail "duplicate watcher replaced the owner PID file"
 
 run_wgksu notification disable
+grep -q 'wgstatus/.StatusReceiver -a io.github.pengdingkang.wgstatus.CANCEL' "$test_state/am.log" ||
+  fail "disable did not explicitly cancel the notification"
 [ "$(run_wgksu notification status)" = "0" ] || fail "notification status should be 0"
 [ ! -f "$test_state/companion.installed" ] || fail "disabling notification did not uninstall companion"
 grep -q '^pm uninstall io.github.pengdingkang.wgstatus$' "$test_state/pm.log" || fail "companion was not uninstalled for every user"
@@ -1162,6 +1172,19 @@ start_notification_daemon
 [ "$(cat "$test_data/run/notifwatch.pid")" = "$notif_daemon_pid" ] || fail "stale PID file was not replaced"
 kill -TERM "$notif_daemon_pid"
 wait_for_daemon_shutdown
+
+echo "7a.1. A frozen watcher cannot orphan its inotifyd on forced stop"
+start_notification_daemon
+kill -STOP "$notif_daemon_pid"
+run_wgksu stop-workers
+wait "$notif_daemon_pid" 2>/dev/null || true
+[ ! -e "$test_data/.notif-events.$notif_daemon_pid.pid" ] || fail "listener PID file was not cleared"
+[ ! -e "$test_data/.notif-events.$notif_daemon_pid" ] || fail "watcher FIFO was not cleared"
+case "$(ps -o stat= -p "$notif_inotify_pid" 2>/dev/null || :)" in
+  ''|Z*) ;; # The container init may not have reaped an orphan zombie yet.
+  *) fail "watcher left its listener running" ;;
+esac
+notif_daemon_pid=""
 
 echo "7b. A daemon that loses pidfile ownership does not reclaim a live owner's file"
 (

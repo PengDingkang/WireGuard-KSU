@@ -44,9 +44,6 @@ case "$1" in
   path)
     for pkg do :; done
     case "$pkg" in
-      com.wireguard.ksu.status)
-        [ -f "$WGKSU_TEST_LEGACY_PACKAGE" ] || exit 1
-        echo 'package:/data/app/com.wireguard.ksu.status/base.apk' ;;
       io.github.pengdingkang.wgstatus)
         [ -f "$WGKSU_TEST_NEW_PACKAGE" ] || exit 1
         echo 'package:/data/app/io.github.pengdingkang.wgstatus/base.apk' ;;
@@ -55,7 +52,7 @@ case "$1" in
     ;;
   install) : > "$WGKSU_TEST_NEW_PACKAGE" ;;
   grant) : ;;
-  uninstall) rm -f "$WGKSU_TEST_LEGACY_PACKAGE" ;;
+  uninstall) rm -f "$WGKSU_TEST_NEW_PACKAGE" ;;
 esac
 EOF
 cat > "$test_tmp/bin/am" <<'EOF'
@@ -64,7 +61,6 @@ printf '%s\n' "$*" >> "$WGKSU_TEST_AM_LOG"
 EOF
 chmod 755 "$test_tmp/bin/settings" "$test_tmp/bin/getprop" "$test_tmp/bin/cmd" \
   "$test_tmp/bin/pm" "$test_tmp/bin/am"
-export WGKSU_TEST_LEGACY_PACKAGE="$test_tmp/legacy-package"
 export WGKSU_TEST_NEW_PACKAGE="$test_tmp/new-package"
 export WGKSU_TEST_AM_LOG="$test_tmp/am.log"
 export WGKSU_TEST_PM_LOG="$test_tmp/pm.log"
@@ -100,6 +96,7 @@ install_module_fixture() {
   cp "$test_tmp/wg" "$stage/wgksu-policy"
   mkdir -p "$stage/scripts"
   cp "$repo_dir/scripts/tether-check.sh" "$stage/scripts/"
+  if [ "$1" = missing-helper ]; then rm "$stage/scripts/tether-check.sh"; fi
   cp "$test_tmp/wgksu" "$stage/wgksu"
   cp "$repo_dir/service.sh" "$repo_dir/boot-completed.sh" "$stage/"
   chmod 644 "$stage/service.sh" "$stage/boot-completed.sh"
@@ -115,11 +112,16 @@ install_module_fixture() {
       set_perm() { chmod "$4" "$1"; }
       set_perm_recursive() { :; }
       . "$1"
-    ' sh "$test_tmp/customize.sh"
+    ' sh "$test_tmp/customize.sh" || return 1
   [ -x "$stage/service.sh" ] || fail "service.sh is missing or not executable"
   [ -x "$stage/boot-completed.sh" ] || fail "boot-completed.sh is missing or not executable"
 }
 
+for file in wg wgksu wgksu-policy tether-check.sh; do echo old > "$test_data/$file"; done
+if install_module_fixture missing-helper 2>/dev/null; then fail "accepted a missing tether helper"; fi
+for file in wg wgksu wgksu-policy tether-check.sh; do
+  [ "$(cat "$test_data/$file")" = old ] || fail "$file replaced after a failed upgrade"
+done
 install_module_fixture fresh
 [ ! -f "$test_data/notification" ] || fail "fresh install unexpectedly enabled notifications"
 [ -f "$stage/skip_mount" ] || fail "fresh install unexpectedly enables mounting"

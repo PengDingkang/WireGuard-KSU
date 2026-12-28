@@ -44,8 +44,9 @@ public final class StatusReceiver extends BroadcastReceiver {
             String blocked = intent.getStringExtra("blocked");
             String toast = intent.getStringExtra("toast");
 
-            StatusNotifier.saveState(context, state, iface, ip4, ip6, mtu, dns, net, blocked);
-            int result = StatusNotifier.post(context, state, iface, ip4, ip6, mtu, dns, net, blocked);
+            boolean actions = !"0".equals(intent.getStringExtra("actions"));
+            StatusNotifier.saveState(context, state, iface, ip4, ip6, mtu, dns, net, blocked, actions);
+            int result = StatusNotifier.post(context, state, iface, ip4, ip6, mtu, dns, net, blocked, actions);
 
             // am's default result=0 is also returned when this receiver never
             // ran. ACK only after NotificationManager accepted the post, and

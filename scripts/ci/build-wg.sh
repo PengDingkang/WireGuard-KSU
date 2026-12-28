@@ -35,4 +35,12 @@ aarch64-linux-gnu-strip "$build_dir/wireguard-tools/src/wg"
 file "$build_dir/wireguard-tools/src/wg" | tee "$build_dir/wg-file.txt"
 grep -Eq 'ELF 64-bit.*ARM aarch64.*statically linked' "$build_dir/wg-file.txt"
 
+# Record the glibc version from the *target* headers, not the build host.
+# Bind it to this binary so packaging cannot silently reuse stale metadata.
+libc_version=$(printf '#include <features.h>\n__GLIBC__ __GLIBC_MINOR__\n' |
+  aarch64-linux-gnu-gcc -E -P -x c - | awk 'NF==2 && $1~/^[0-9]+$/ && $2~/^[0-9]+$/ {print $1 "." $2}')
+[ -n "$libc_version" ] || { echo "Missing target glibc version" >&2; exit 1; }
 cp "$build_dir/wireguard-tools/src/wg" "$workspace/wg"
+mkdir -p "$workspace/dist"
+printf '%s %s\n' "$(sha256sum "$workspace/wg" | cut -d' ' -f1)" "$libc_version" > "$workspace/dist/wg.glibc"
+echo "wg: statically linked against glibc $libc_version"

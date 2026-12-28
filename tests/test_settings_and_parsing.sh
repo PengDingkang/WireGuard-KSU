@@ -71,17 +71,27 @@ check_ssid '  mWifiInfo SSID: "Cafe, 2nd floor", BSSID: aa:bb:cc:dd:ee:ff, Suppl
 check_ssid 'mWifiInfo SSID: <unknown ssid>, BSSID: 02:00:00:00:00:00, Supplicant state: COMPLETED' ''
 check_ssid 'mWifiInfo SSID: "Old", BSSID: aa:bb:cc:dd:ee:ff, Supplicant state: DISCONNECTED' ''
 
-echo "Saved networks lose their security type, also a combined one"
+echo "Root wifi status prefers the primary client and ignores an idle secondary"
+cmd() { printf '%s\n' "$wifi_status_fixture"; }
+wifi_status_fixture='==== ClientModeManager instance: ConcreteClientModeManager{id=1 iface=wlan1 role=ROLE_CLIENT_LOCAL_ONLY} ====
+Wifi is connected to "Local"
+==== ClientModeManager instance: ConcreteClientModeManager{id=2 iface=wlan0 role=ROLE_CLIENT_PRIMARY} ====
+Wifi is connected to " Home WiFi "
+==== ClientModeManager instance: ConcreteClientModeManager{id=3 iface=wlan2 role=ROLE_CLIENT_SECONDARY_TRANSIENT} ====
+Wifi is not connected'
+[ "$(detect_wifi_ssid "")" = ' Home WiFi ' ] || fail "missed the connected primary"
+wifi_status_fixture='Wifi is not connected
+Wifi is connected to "Office"'
+[ "$(detect_wifi_ssid "")" = Office ] || fail "missed the connected client"
+
+echo "Saved networks lose their security type, also a combined or multiword one"
 cmd() {
-  cat <<'LIST'
-Network Id      SSID                         Security type
-0            Home                            wpa2-psk
-1            Home 5G                         wpa2-psk/wpa3-sae^
-2            Guest open                      open
-3            Office                          wpa2-eap/wpa3-enterprise
-LIST
+  echo 'Network Id      SSID                         Security type'
+  printf '%-12d %-32s %-4s\n' 0 Home wpa2 1 'Home 5G' 'wpa2-psk/wpa3-sae^' \
+    2 'Guest open' open 3 Office 'wpa3 enterprise 192-bit' \
+    4 '  Hotel' 'passpoint r1/r2' 5 '01234567890123456789012345678901' dpp
 }
-[ "$(list_saved_wifi_ssids | sort)" = "$(printf 'Guest open\nHome\nHome 5G\nOffice')" ] ||
+[ "$(list_saved_wifi_ssids)" = "$(printf 'Home\nHome 5G\nGuest open\nOffice\n  Hotel\n01234567890123456789012345678901')" ] ||
   fail "saved networks: $(list_saved_wifi_ssids)"
 
 echo "Re-resolving reports a failure, but still handles the other tunnels"
@@ -129,11 +139,16 @@ echo "Without strict DNS, a dead tunnel does not block the lookup of its new end
   unset -f resolve_endpoint_host
   eval "$(sed -n '/^resolve_endpoint_host() {$/,/^}$/p' "$work/lib")"
   resolve_host() { [ "$1" = fine.invalid ] && echo 192.0.2.1; }
-  resolve_host_via_underlay() { echo 192.0.2.77; }
-  any_running() { return 0; }
+  resolve_host_via_underlay() { [ "$2" = root ] && echo 192.0.2.77; }
+  peer_routes() { printf 'key-a\t%s\n' "$allowed"; }
+  WG=peer_routes
+  allowed=10.0.0.0/24
   [ "$(resolve_endpoint_host fine.invalid)" = 192.0.2.1 ] || fail "skipped the working system resolver"
-  [ "$(resolve_endpoint_host moved.invalid)" = 192.0.2.77 ] || fail "did not ask the physical network"
-  any_running() { return 1; }
+  if resolve_endpoint_host moved.invalid; then fail "used a physical fallback for a split tunnel"; fi
+  for allowed in '0.0.0.0/0' '::/0' '0.0.0.0/1 128.0.0.0/1' '::/1 8000::/1'; do
+    [ "$(resolve_endpoint_host moved.invalid)" = 192.0.2.77 ] || fail "did not ask the physical network under $allowed"
+  done
+  iface_running() { return 1; }
   if resolve_endpoint_host moved.invalid; then fail "changed routes for a lookup without any tunnel"; fi
 ) || exit 1
 
@@ -141,7 +156,14 @@ echo "A prefix that already belongs to another tunnel is a conflict, even with o
 (
   wg_names() { echo 'wga wgb'; }
   WG=wg_names
-  ip() { case "$*" in *' route show '*) printf '%s\n' "$table" ;; *) fail "changed routes: $*" ;; esac; }
+  ip() {
+    case "$*" in
+      *' route show '*) printf '%s\n' "$table" ;;
+      *' route add '*) echo "$*" >> "$work/local-route-actions" ;;
+      *' route del '*) echo "$*" >> "$work/local-route-actions" ;;
+      *) fail "changed routes: $*" ;;
+    esac
+  }
   ours='10.0.0.0/24 dev wgb proto kernel scope link src 10.0.0.3'
   theirs='10.0.0.0/24 dev wga proto kernel scope link src 10.0.0.2'
   wlan='10.0.0.0/24 dev wlan0 proto kernel scope link src 10.0.0.9'
@@ -155,6 +177,14 @@ $ours"
   table="$wlan
 $ours"
   add_allowed_ip_route 4 10.0.0.0/24 wgb || fail "the current Wi-Fi blocked an installed route"
+  table="10.0.0.0/24 dev wgb proto static
+$wlan"
+  : > "$work/local-route-actions"
+  add_allowed_ip_route 4 10.0.0.0/24 wgb || fail "could not demote a route after Wi-Fi appeared"
+  grep -Fxq -- '-4 route add 10.0.0.0/24 dev wgb metric 2000' "$work/local-route-actions" ||
+    fail "did not install the local-network fallback: $(cat "$work/local-route-actions")"
+  grep -Fxq -- '-4 route del 10.0.0.0/24 dev wgb metric 0' "$work/local-route-actions" ||
+    fail "did not remove the winning route: $(cat "$work/local-route-actions")"
   # A second full tunnel is refused, not installed as two more specific halves.
   for table in 'default dev wga scope link' '0.0.0.0/1 dev wga scope link
 128.0.0.0/1 dev wga scope link'; do
@@ -193,6 +223,32 @@ echo "Stay Awake state of v1.3.0 is released after an upgrade"
   release_stay_awake_runtime
   grep -qx 'wifi force-hi-perf-mode disabled' "$work/wifi-calls" || fail "left Wi-Fi in high-performance mode"
   [ ! -e "$wg_data/stayawake.wakelock" ] && [ ! -e "$wg_data/stayawake.wifi" ] || fail "kept the old state files"
+  stay_awake_wakelock_state="$wg_data/run/stayawake.wakelock"
+  stay_awake_wifi_state="$wg_data/run/stayawake.wifi"
+  set_stay_awake 1 wifi
+  set_stay_awake 0 wakelock
+  touch "$stay_awake_wakelock_state" "$stay_awake_wifi_state"
+  release_stay_awake_runtime
+  [ "$(cat "$wg_data/stayawake.wifi")" = STAY_AWAKE=1 ] || fail "removed wifi preference"
+  [ "$(cat "$wg_data/stayawake.wakelock")" = STAY_AWAKE=0 ] || fail "removed wakelock preference"
+) || exit 1
+
+echo "Resuming Auto-Tunnel distinguishes partial route repair from policy failure"
+(
+  auto_tunnel_apply() { return "$apply_status"; }
+  any_running() { return 0; }
+  repair_endpoint_routes() { dispatch_tunnel_operation repair "$1" 0; }
+  repair_endpoint_routes_locked() { return 3; }
+  apply_stay_awake_runtime() { :; }
+  update_desc() { :; }
+  auto_tunnel_ensure_daemon() { :; }
+  notif_ensure_daemon() { :; }
+  apply_status=0
+  auto_tunnel_resume wga
+  [ "$?" = 3 ] || fail "converted partial route repair to failure"
+  apply_status=1
+  auto_tunnel_resume wga
+  [ "$?" = 1 ] || fail "lost the failure to apply rules"
 ) || exit 1
 
 echo "Repairing or re-resolving a stopped tunnel by name is an error"

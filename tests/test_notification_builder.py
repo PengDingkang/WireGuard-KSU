@@ -157,7 +157,6 @@ SOURCES = {
     "android/R.java": "package android; public class R { public static class color { public static final int system_accent1_600=1,system_neutral2_500=2; } }",
     "io/github/pengdingkang/wgstatus/R.java": "package io.github.pengdingkang.wgstatus; public class R { public static class drawable { public static final int ic_stat_wg=1,ic_stat_wg_off=2; } }",
     "io/github/pengdingkang/wgstatus/OpenPanelActivity.java": "package io.github.pengdingkang.wgstatus; public class OpenPanelActivity {}",
-    "io/github/pengdingkang/wgstatus/ActionReceiver.java": "package io.github.pengdingkang.wgstatus; public class ActionReceiver {}",
     "NotificationContract.java": """
         import android.app.*;
         import android.content.*;
@@ -172,7 +171,7 @@ SOURCES = {
                             android.os.Build.VERSION.SDK_INT=sdk;
                             Locale.setDefault(new Locale(lang));
                             Context context=new Context();
-                            int result=StatusNotifier.post(context,state,"wg0","10.0.0.2","fd00::2","1420","10.0.0.1","Wi-Fi Home_5G",blocked);
+                            int result=StatusNotifier.post(context,state,"wg0","10.0.0.2","fd00::2","1420","10.0.0.1","Wi-Fi Home_5G",blocked,true);
                             Notification n=context.manager.last;
                             if(result!=StatusNotifier.RESULT_POSTED) throw new AssertionError("Posted status must be acknowledged: "+state);
                             if(n.deleteIntent==null || n.deleteIntent.activity || n.deleteIntent.intent.target!=ActionReceiver.class ||
@@ -181,7 +180,7 @@ SOURCES = {
                                 throw new AssertionError("Dismissal must notify the immutable ActionReceiver callback: "+state);
                             if(n==null || n.contentIntent!=null) throw new AssertionError("Status body must have no click operation: "+state);
                             NotificationChannel channel=context.manager.lastChannel;
-                            if(channel==null || !channel.id.equals(n.channelId) || channel.importance!=NotificationManager.IMPORTANCE_DEFAULT ||
+                            if(channel==null || !channel.id.equals(n.channelId) || channel.importance!=NotificationManager.IMPORTANCE_LOW ||
                                     channel.lockscreen!=Notification.VISIBILITY_PRIVATE)
                                 throw new AssertionError("Status channel must be visible, and private on the lock screen");
                             // A locked phone may show that a VPN exists, not its addresses or the network name.
@@ -218,7 +217,7 @@ SOURCES = {
                     String name="en".equals(language)?"WireGuard Status":"zh".equals(language)?"WireGuard 运行状态":"Статус WireGuard";
                     updates++;
                     for(int repeat=0;repeat<2;repeat++) {
-                        int result=StatusNotifier.post(renamed,"running","wg0","","","","","","");
+                        int result=StatusNotifier.post(renamed,"running","wg0","","","","","","",true);
                         if(renamed.manager.creates!=updates || renamed.manager.deletes!=0 ||
                                 renamed.manager.lastChannel!=original || !name.equals(original.getName()) ||
                                 result!=StatusNotifier.RESULT_USER_BLOCKED)
@@ -228,7 +227,7 @@ SOURCES = {
                 Context blockedContext=new Context();
                 blockedContext.manager.enabled=false;
                 blockedContext.permission=-1;
-                if(StatusNotifier.post(blockedContext,"running","wg0","10.0.0.2","","1420","","","")!=StatusNotifier.RESULT_BLOCKED)
+                if(StatusNotifier.post(blockedContext,"running","wg0","10.0.0.2","","1420","","","",true)!=StatusNotifier.RESULT_BLOCKED)
                     throw new AssertionError("Revoked notification permission must be reported to wgksu");
 
                 StatusReceiver receiver=new StatusReceiver();
@@ -245,6 +244,19 @@ SOURCES = {
                 if(receiver.result!=7137) throw new AssertionError("Channel block was treated as revocation");
                 Context lifecycle=new Context();
                 java.io.File actionFile=new java.io.File(lifecycle.getFilesDir(),"action.req");
+                StatusNotifier.post(lifecycle,"running","wg0","","","","","","",false);
+                if(!lifecycle.manager.last.actions.isEmpty() || !lifecycle.manager.last.text.contains("inotifyd"))
+                    throw new AssertionError("Missing listener left dead actions on the notification");
+                StatusNotifier.post(lifecycle,"running","wg0","","","","","","",true);
+                Notification confirmed=lifecycle.manager.last;
+                ActionReceiver actions=new ActionReceiver();
+                for (String action : new String[]{StatusNotifier.ACTION_START, StatusNotifier.ACTION_STOP}) {
+                    actions.onReceive(lifecycle,new Intent(lifecycle,ActionReceiver.class).setAction(action));
+                    if(lifecycle.manager.last != confirmed || !actionFile.isFile())
+                        throw new AssertionError("Unconfirmed tap replaced the status with a transition");
+                }
+                receiver.onReceive(lifecycle,new Intent(lifecycle,StatusReceiver.class).setAction(StatusNotifier.ACTION_CANCEL));
+                if(lifecycle.manager.last!=null) throw new AssertionError("Cancel did not clear the notification");
                 actionFile.delete();
                 receiver.onReceive(lifecycle,new Intent(lifecycle,StatusReceiver.class).setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
                 if(!actionFile.isFile() || !new String(java.nio.file.Files.readAllBytes(actionFile.toPath()),java.nio.charset.StandardCharsets.UTF_8).startsWith("resync\\n"))
@@ -281,5 +293,6 @@ with tempfile.TemporaryDirectory(prefix="wgksu-notification-contract-") as tmp:
         java.append(str(file))
     java.append(str(ROOT / "companion/src/io/github/pengdingkang/wgstatus/StatusNotifier.java"))
     java.append(str(ROOT / "companion/src/io/github/pengdingkang/wgstatus/StatusReceiver.java"))
+    java.append(str(ROOT / "companion/src/io/github/pengdingkang/wgstatus/ActionReceiver.java"))
     subprocess.run(["javac", "-encoding", "UTF-8", "-d", str(root / "classes"), *java], check=True)
-    subprocess.run(["java", "-cp", str(root / "classes"), "NotificationContract"], check=True)
+    subprocess.run(["java", f"-Djava.io.tmpdir={root}", "-cp", str(root / "classes"), "NotificationContract"], check=True)

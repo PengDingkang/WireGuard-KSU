@@ -204,6 +204,7 @@
   "btnCreate": "Создать и изменить",
   "invalidInterfaceName": "Недопустимое имя (1–15 символов: a-z, 0-9, _, -, .)",
   "ifaceAlreadyExists": "Интерфейс {name} уже существует",
+  "interfaceInUse": "Имя {name} уже занято другим сетевым интерфейсом",
   "modalDeleteTitle": "Удалить конфиг",
   "deleteConfirm": "Удалить {name}.conf? Интерфейс будет остановлен, правила удалены.",
   "deletedToast": "{name} удалён",

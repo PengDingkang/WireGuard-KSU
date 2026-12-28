@@ -1621,6 +1621,10 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     });
   }
 
+  // wgksu waits up to 30 s for another tunnel operation to finish. Outlast
+  // that, so its own error message is shown instead of a generic timeout.
+  const TUNNEL_OP_TIMEOUT = 50000;
+
   async function run(cmd, timeoutMs = 15000) {
     let timer = null;
     try {
@@ -2339,9 +2343,20 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       const s = String(value || '').trim();
       if (s.length >= 6 && !generic.has(s.toLowerCase()) && !s.startsWith('REPLACE_WITH_')) values.add(s);
     };
+    // Explicit Wi-Fi labels are always masked below. Avoid treating
+    // structural words and actual interface names as secrets in unrelated
+    // free text simply because a saved network has the same name.
+    const structural = new Set([
+      ...generic, 'interface', 'peer', 'address', 'privatekey', 'publickey', 'presharedkey',
+      'endpoint', 'dns', 'mtu', 'allowedips', 'listenport', 'persistentkeepalive',
+      'main', 'local', 'lookup', 'table', 'pref', 'from', 'all', 'dev', 'via', 'metric',
+      'src', 'proto', 'scope', 'link', 'route', 'rule', 'fwmark', 'iif', 'lo', 'up', 'down',
+      'wifi', 'wi-fi', 'ssid', 'start', 'stop', 'running', 'stopped', 'error', 'failed',
+      ...(state.ifaces || []), ...(state.runningIfaces || []), state.snapshot?.cur
+    ].map((s) => String(s || '').toLowerCase()));
     const addSsid = (value) => {
       const s = String(value ?? '');
-      if (s.trim().length > 0 && s !== '(none)') values.add(s);
+      if (s.trim() && !structural.has(s.trim().toLowerCase())) values.add(s);
     };
     const snap = state.snapshot;
     if (snap) {
@@ -2495,7 +2510,9 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     });
 
     // SSID labels cover unknown/historical SSIDs; literal list below covers known SSIDs standalone.
-    out = out.replace(/(\bSSID\s*[:=]\s*)([^\r\n]+)/gi, (m, pre) => `${pre}${MASK_TOKEN}`);
+    out = out.replace(/(\b(?:WIFI_)?SSID\s*[:=]\s*)([^\r\n]+)/gi, (m, pre) => `${pre}${MASK_TOKEN}`);
+    out = out.replace(/(\bwi-?fi\s*(?:·|is connected to)\s*)[^\r\n]+/gi, (m, pre) => `${pre}${MASK_TOKEN}`);
+    out = out.replace(/(\bwi-?fi\s+")[^"\r\n]*"/gi, (m, pre) => `${pre}${MASK_TOKEN}"`);
     out = out.replace(/(\(\s*(?:wifi|wi-fi)\s*:\s*)(?:[^()\r\n]|\([^()\r\n]*\))*\)/gi, (m, pre) => `${pre}${MASK_TOKEN})`);
     out = out.replace(/(\b(?:wifi|wi-fi):)(\s*)([^\r\n]+)/gi, (m, label, ws, rest) => {
       if (rest === MASK_TOKEN || rest.startsWith(`${MASK_TOKEN})`)) return m;
@@ -2577,8 +2594,14 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
   }
 
   function hasMaskMarker(text) {
-    const s = String(text || '');
-    return s.includes('•') || s.includes('●') || /\[redacted\]|<redacted>/i.test(s);
+    // A comment is user-authored text, not a masked value.  Bullets in a
+    // comment (for example "QoS • backup") must remain saveable; inspect only
+    // values before the first comment delimiter on each line.
+    return String(text || '').split(/\r?\n/).some((line) => {
+      const hash = line.indexOf('#');
+      const value = hash < 0 ? line : line.slice(0, hash);
+      return value.includes('•') || value.includes('●') || /\[redacted\]|<redacted>/i.test(value);
+    });
   }
 
   function scopeForCurrentTab() {
@@ -2704,10 +2727,23 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
   }
 
   function refreshPrivacyViews() {
+    // A reveal timeout rebuilds the whole form. Keep the input the user
+    // is editing, without ever putting its value into the HTML template.
+    const input = state.tab === 'auto' && document.getElementById('ssidInput');
+    const focused = input && input === document.activeElement;
+    const selection = focused && [input.selectionStart, input.selectionEnd];
     resetCache();
     syncPrivacyUi();
     renderActiveTab();
     renderKeyResult();
+    const next = input && document.getElementById('ssidInput');
+    if (next && next !== input) {
+      next.value = input.value;
+      if (focused) {
+        next.focus({ preventScroll: true });
+        next.setSelectionRange(...selection);
+      }
+    }
   }
 
   function clearInactiveSensitiveContainers() {
@@ -2895,7 +2931,10 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       }
     }
     const res = {};
-    for (const [k, v] of Object.entries(out)) res[k] = v.join('\n').trim();
+    for (const [k, v] of Object.entries(out)) {
+      const text = v.join('\n');
+      res[k] = (k === 'AUTO_SSIDS' || k === 'NETINFO') ? text : text.trim();
+    }
     return res;
   }
 
@@ -2903,7 +2942,10 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     const map = {};
     for (const line of String(text || '').split('\n')) {
       const eq = line.indexOf('=');
-      if (eq > 0) map[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      const value = line.slice(eq + 1).replace(/\r$/, '');
+      map[key] = key === 'WIFI_SSID' ? value : value.trim();
     }
     return map;
   }
@@ -3254,7 +3296,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     const kv = parseKV(sec.SETTINGS || '');
     const net = parseKV(sec.NETINFO || '');
     const dnsSt = parseKV(sec.DNSSTATUS || '');
-    const autoSsids = (sec.AUTO_SSIDS || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    const autoSsids = (sec.AUTO_SSIDS || '').split(/\r?\n/).filter(Boolean);
 
     const rInfo = computeRates(cur, isUp, wgDump);
     const { totalRx, totalTx, rxRate, txRate, peerRates } = rInfo;
@@ -3373,7 +3415,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     await nextPaint();
     const r = await run(`'${WGKSU_CMD}' list-wifi 2>/dev/null`, 8000);
     state.savedWifiLoading = false;
-    state.savedWifi = r.errno === 0 ? r.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+    state.savedWifi = r.errno === 0 ? r.stdout.split(/\r?\n/).filter(Boolean) : [];
     rerenderAuto();
   }
 
@@ -4275,11 +4317,20 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     syncPrivacyUi();
   }
 
-  async function writeFileSafe(path, content) {
+  async function writeFileSafe(path, content, newIface = '') {
     const norm = String(content).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const eof = makeSentinel(norm);
     const body = norm.length && !norm.endsWith('\n') ? norm + '\n' : norm;
-    return run(`umask 077 && cat > '${path}' <<'${eof}'\n${body}${eof}`);
+    const write = `umask 077 && cat > '${path}' <<'${eof}'\n${body}${eof}`;
+    if (!newIface) return run(write);
+    // Don't adopt a link owned by another app. Re-check the cached config
+    // list on disk, then use noclobber in case a config appears meanwhile.
+    return run(`(
+if [ -e '${path}' ] || [ -L '${path}' ]; then exit 17; fi
+if ip link show dev '${newIface}' >/dev/null 2>&1; then exit 18; fi
+set -C || exit 1
+${write}
+)`);
   }
 
   // Flush one paint frame so Android WebView renders spinners BEFORE JNI window.ksu.exec() starts
@@ -4326,7 +4377,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     await nextPaint();
 
     try {
-      const r = await run(`'${WGKSU_CMD}' ${action} '${iface}'`, 20000);
+      const r = await run(`'${WGKSU_CMD}' ${action} '${iface}'`, TUNNEL_OP_TIMEOUT);
       const errDetail = (r.stderr || r.stdout || String(r.errno)).trim();
       const safeDetail = safeCommandDetail(errDetail);
       if (r.stderr === 'TIMEOUT') ifaceToast(iface, t('commandTimedOut'), true);
@@ -4385,8 +4436,9 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       if (parked && contentOf(parked) === contentOf(d)) state.autoDrafts.delete(iface);
       if (state.autoDraft.iface === iface && contentOf(state.autoDraft) === contentOf(d)) state.autoDraft.dirty = false;
 
-      const rr = await run(`'${WGKSU_CMD}' auto-tunnel-resume '${iface}'`, 18000);
+      const rr = await run(`'${WGKSU_CMD}' auto-tunnel-resume '${iface}'`, TUNNEL_OP_TIMEOUT);
       if (rr.errno === 0) ifaceToast(iface, t('autoSavedToast'));
+      else if (rr.errno === 3) ifaceToast(iface, t('autoSavedToast') + ' ' + t('startPartialRestoreFallback'));
       else ifaceToast(iface, t('autoSavedNotApplied') + failureDetail(rr), true);
       await refreshSnapshot(false);
     } finally {
@@ -4404,8 +4456,9 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
   }
 
   function addSsidToDraft(raw) {
-    const s = String(raw || '').trim();
-    if (!s) return;
+    // SSIDs are compared byte-for-byte by wgksu, spaces included.
+    const s = String(raw ?? '');
+    if (!s || /[\r\n\0]/.test(s)) return;
     editAutoDraft((d) => {
       if (d.ssids.includes(s)) return false;
       d.ssids.push(s);
@@ -4557,7 +4610,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
         if (state.editSession === session) leaveEditMode(false);
 
         if (andRestart) {
-          const rr = await run(`'${WGKSU_CMD}' restart '${iface}'`, 20000);
+          const rr = await run(`'${WGKSU_CMD}' restart '${iface}'`, TUNNEL_OP_TIMEOUT);
           const rrDetail = safeCommandDetail(rr.stderr || rr.stdout || String(rr.errno));
           if (rr.errno === 2 && rrDetail) ifaceToast(iface, rrDetail, true);
           else if (rr.errno !== 0) ifaceToast(iface, t('actionFailed') + rrDetail, true);
@@ -4665,7 +4718,9 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       const conf = tpl === 'dual'
         ? `[Interface]\nPrivateKey = ${lines[0]}\nAddress = 10.0.0.2/32, fd00::2/128\nDNS = 1.1.1.1, 2606:4700:4700::1111\nMTU = 1420\n\n[Peer]\nPublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY\nEndpoint = REPLACE_WITH_SERVER_IP:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n`
         : `[Interface]\nPrivateKey = ${lines[0]}\nAddress = 10.0.0.2/24\n# DNS = 1.1.1.1\n# MTU = 1420\n\n[Peer]\nPublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY\nEndpoint = REPLACE_WITH_SERVER_IP:51820\nAllowedIPs = 10.0.0.0/24\nPersistentKeepalive = 25\n`;
-      const w = await writeFileSafe(`${WG_DATA}/${name}.conf`, conf);
+      const w = await writeFileSafe(`${WG_DATA}/${name}.conf`, conf, name);
+      if (w.errno === 17) { toast(t('ifaceAlreadyExists', { name }), true); return; }
+      if (w.errno === 18) { toast(t('interfaceInUse', { name }), true); return; }
       if (w.errno !== 0) { toast(t('createConfigFailed') + safeCommandDetail(w.stderr), true); return; }
       if (isModalOpen('newIfaceModal')) closeModals();
       // Drafts of a removed interface with the same name do not belong here.
@@ -4713,7 +4768,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       // failed. wgksu stop treats an already-absent interface as success, so
       // this guard also safely handles a stale UI snapshot while catching real
       // teardown errors and command timeouts.
-      const stop = await run(`'${WGKSU_CMD}' stop '${iface}'`, 15000);
+      const stop = await run(`'${WGKSU_CMD}' stop '${iface}'`, TUNNEL_OP_TIMEOUT);
       if (stop.errno !== 0) {
         toast(t('deleteStopFailed') + failureDetail(stop), true);
         return;
@@ -4790,7 +4845,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
     }
     state.pending.set(key, on);
     input.disabled = true;
-    const r = await run(`'${WGKSU_CMD}' ${command}${on ? 'enable' : 'disable'} '${iface}'`, 30000);
+    const r = await run(`'${WGKSU_CMD}' ${command}${on ? 'enable' : 'disable'} '${iface}'`, TUNNEL_OP_TIMEOUT);
     settingsWrites++;
     state.pending.delete(key);
     const ok = r.errno === 0;
@@ -4938,8 +4993,9 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
         const iface = actionIface();
         if (!iface) return;
         await withButtonBusy(resumeBtn, t('btnResumingAuto'), async () => {
-          const r = await run(`'${WGKSU_CMD}' auto-tunnel-resume '${iface}'`, 18000);
+          const r = await run(`'${WGKSU_CMD}' auto-tunnel-resume '${iface}'`, TUNNEL_OP_TIMEOUT);
           if (r.errno === 0) ifaceToast(iface, t('autoResumedToast'));
+          else if (r.errno === 3) ifaceToast(iface, t('autoResumedToast') + ' ' + t('startPartialRestoreFallback'));
           else ifaceToast(iface, t('actionFailed') + failureDetail(r), true);
           state.cache.overview = '';
           state.cache.overviewStruct = '';
@@ -5008,7 +5064,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
         const iface = actionIface();
         if (!iface) return;
         await withButtonBusy(runRrBtn, t('btnResolving'), async () => {
-          const r = await run(`'${WGKSU_CMD}' reresolve-dns '${iface}'`, 20000);
+          const r = await run(`'${WGKSU_CMD}' reresolve-dns '${iface}'`, 30000);
           await refreshSnapshot(false);
           if (r.errno === 0) ifaceToast(iface, t('reresolveComplete'));
           else ifaceToast(iface, t('reresolveFailed') + failureDetail(r), true);

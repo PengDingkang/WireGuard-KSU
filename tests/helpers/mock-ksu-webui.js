@@ -72,6 +72,7 @@
   const mock = {
     K, S, wg1Priv,
     running: new Set(['wg0']),
+    networkLinks: new Set(),
     manualPause: { wg0: false, wg1: false },
     autoStart: { wg0: true, wg1: false },
     stayAwake: { wg0: true, wg1: false },
@@ -289,6 +290,14 @@
       const failure = mock.failNext;
       mock.failNext = null;
       return [failure.errno ?? 1, failure.stdout ?? '', failure.stderr ?? ''];
+    }
+    const guardedConfig = cmd.match(/if \[ -e '([^']+)' \].*exit 17; fi/);
+    if (guardedConfig && Object.prototype.hasOwnProperty.call(mock.files, guardedConfig[1])) {
+      return [17, '', ''];
+    }
+    const guardedLink = cmd.match(/if ip link show dev '([^']+)' .*exit 18; fi/);
+    if (guardedLink && (mock.networkLinks.has(guardedLink[1]) || mock.running.has(guardedLink[1]))) {
+      return [18, '', ''];
     }
     if (applyHeredocWrites(cmd)) return [0, '', ''];
 

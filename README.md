@@ -141,6 +141,9 @@ The lock screen only shows whether the tunnel is connected, without addresses, D
 or network names. On Android 12 and later the buttons require unlocking the device.
 **Stop** pauses Auto-Tunnel only for the tunnels that were running.
 
+Notification actions require a working `inotifyd` (BusyBox or Android). Without it, enabling
+notifications fails; previously enabled notifications show status only.
+
 After switching Wi-Fi/mobile data, run these commands in a root shell:
 
 ```sh
@@ -154,6 +157,13 @@ confirm recovery. To check the pinned route for a peer whose current IPv4 endpoi
 is `198.51.100.10:51820`, for example, inspect the `dev` in
 `ip -4 route show table main 198.51.100.10/32`. `/data/adb/wireguard/wgksu notification sync`
 only reads state and refreshes the notification.
+
+### WebUI masking
+
+Masking is on by default. It hides keys, Wi-Fi names, domains and parts of public IP addresses
+in previews and logs. **Reveal 30s** affects only the current section. Settings remembers the
+masking preference on this device. The editor and files on disk contain real values. Check
+screenshots and logs before sharing: private addresses, ports and some free text remain visible.
 
 ### Logs
 
@@ -194,9 +204,9 @@ The interface names `conf` and `log`, and names ending in `.conf` or `.ssids`, a
 Common WireGuard fields used by `wg setconf`, along with `Address`, `DNS`, and `MTU`, are supported.
 The module does not run wg-quick `PreUp`, `PostUp`, `PreDown`, or `PostDown` hooks, and does not implement the `Table` or `SaveConfig` options. Do not rely on these options for additional network setup.
 
-If `AllowedIPs` contains the network the phone is currently connected to (for example a remote
-`192.168.1.0/24` while on a Wi-Fi with the same range), the local network keeps working, that
-one route is skipped with a warning in the log, and the rest of the tunnel starts normally.
+If an `AllowedIPs` prefix matches the connected LAN (for example, both use `192.168.1.0/24`),
+the module installs the tunnel route behind the local route with metric 2000. The tunnel route
+takes over when the LAN disconnects. After editing `Address`, restart the tunnel to apply it.
 
 ### Strict DNS
 
@@ -210,8 +220,9 @@ While a tunnel with strict DNS runs, it affects the **whole device**, also for a
   NAT for that address family. TCP/UDP 853 (DoT/DoQ) is rejected. With only IPv4 servers
   configured, DNS over IPv6 is rejected, and the other way round. AAAA answers are not affected.
 - Android Private DNS is turned off only if it is set to a hostname. "Automatic" is left alone.
-- Loopback, multicast and other VPN interfaces (`tun*`) are exempt, so local DNS modules, mDNS
-  (Cast, printers) and VPN apps keep working.
+- The packet filters exempt loopback, multicast and interfaces named `tun*`. Not all VPNs
+  use such names. Even on `tun0`, another VPN app can lose DNS when the device-wide
+  resolver changes or the tunnel's DNS server cannot be reached.
 
 Requirements: at most 4 servers, a tunnel `Address` of the same family, servers covered by
 `AllowedIPs`, and no peer endpoint on UDP port 53 or 853. Names in `DNS =` are search domains;
@@ -343,3 +354,5 @@ repository. The first verified stable release creates `update.json` if needed.
 This project (module scripts and WebUI) is licensed under the [MIT License](LICENSE).
 
 The `wg` tool is built by CI from [wireguard-tools](https://git.zx2c4.com/wireguard-tools) and is subject to [GPL-2.0](https://git.zx2c4.com/wireguard-tools/about/).
+The static build links glibc. Its version and LGPL-2.1 text are included in `third-party-notices.txt`.
+Run `scripts/ci/build-wg.sh` before packaging, or supply the target `WG_GLIBC_VERSION` for a prebuilt binary.

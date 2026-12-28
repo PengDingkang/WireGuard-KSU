@@ -78,12 +78,15 @@ if [ "$(unzip -p "$package_path" wgksu-policy | wc -c)" -gt 131072 ]; then
   echo "Oversized private routing helper" >&2; exit 1
 fi
 
-for notice in 'GNU GENERAL PUBLIC LICENSE' 'Zig contributors' 'musl as a whole'; do
+for notice in 'GNU GENERAL PUBLIC LICENSE' 'Zig contributors' 'musl as a whole' 'GNU C Library (glibc ' 'GNU LESSER GENERAL PUBLIC LICENSE'; do
   if ! unzip -p "$package_path" third-party-notices.txt | grep -Fq "$notice"; then
     echo "third-party-notices.txt is missing: $notice" >&2
     exit 1
   fi
 done
+
+unzip -p "$package_path" third-party-notices.txt |
+  grep -Eq 'glibc [0-9]+\.[0-9]+\)' || { echo 'Missing target glibc version' >&2; exit 1; }
 
 for forbidden_pattern in \
   '^\.git/' \

@@ -204,6 +204,7 @@
   "btnCreate": "Create & Edit",
   "invalidInterfaceName": "Invalid name (1–15 letters, digits, _, - or .)",
   "ifaceAlreadyExists": "Interface {name} already exists",
+  "interfaceInUse": "Interface name {name} is already used by another network link",
   "modalDeleteTitle": "Delete Config",
   "deleteConfirm": "Delete {name}.conf? This stops the interface and removes its rules permanently.",
   "deletedToast": "{name} deleted",

@@ -12,9 +12,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # Isolate wg_up_locked (the transaction inside the process lock); no real
 # network, resolver, sysctl, rules or Android services are used.
+export WGKSU_NO_DAEMON=1
 acquire_endpoint_routes_lock() { :; }
 release_endpoint_routes_lock() { :; }
-restore_legacy_captive_portal() { :; }
 sync_tunnel_mtu() { :; }
 sync_mss_clamping() { :; }
 sync_policy_rules() { :; }
@@ -42,8 +42,8 @@ ip() {
       case "$mode" in shared_*) echo "192.0.2.15 dev rmnet1" ;; esac
       ;;
     *" route show "*) : ;;
-    "-6 route replace "*) case "$mode" in *route_fail) return 1 ;; esac; echo "$*" >> "$events" ;;
-    "-4 route replace "*|*" route del "*) echo "$*" >> "$events" ;;
+    "-6 route add "*) case "$mode" in *route_fail) return 1 ;; esac; echo "$*" >> "$events" ;;
+    "-4 route add "*|*" route del "*) echo "$*" >> "$events" ;;
     *) fail "unexpected ip: $*" ;;
   esac
 }
@@ -110,13 +110,13 @@ EOF
       [ ! -e "$link" ] || fail "$mode: failed start left an interface"
       if grep -Eq '^(up|published)$' "$events"; then fail "$mode: published an incomplete tunnel"; fi
       if [ "$mode" = shared_link_fail ]; then
-        grep -qx -- '-6 route del 2001:db8::2/128' "$events" || fail "left newly added route after link-up failed"
+        grep -qx -- '-6 route del 2001:db8::2/128 proto 242' "$events" || fail "left newly added route after link-up failed"
       fi
       case "$mode" in
         shared_*) if grep -q -- '-4 route del' "$events"; then fail "$mode: deleted pre-existing IPv4 host route"; fi ;;
       esac
       if [ "$mode" = route_fail ]; then
-        grep -qx -- '-4 route del 192.0.2.15/32' "$events" || fail 'first peer route leaked when second failed'
+        grep -qx -- '-4 route del 192.0.2.15/32 proto 242' "$events" || fail 'first peer route leaked when second failed'
       fi
       ;;
     system|native|passive)
@@ -124,8 +124,8 @@ EOF
       [ -e "$link" ] || fail "$mode: missing link"
       grep -qx up "$events" || fail "$mode: not brought up"
       if [ "$mode" != passive ]; then
-        grep -qx -- '-4 route replace 192.0.2.15/32 dev rmnet1' "$events" || fail "$mode: missing IPv4 route"
-        grep -qx -- '-6 route replace 2001:db8::2/128 dev rmnet1' "$events" || fail "$mode: missing IPv6 route"
+        grep -qx -- '-4 route add 192.0.2.15/32 dev rmnet1 proto 242' "$events" || fail "$mode: missing IPv4 route"
+        grep -qx -- '-6 route add 2001:db8::2/128 dev rmnet1 proto 242' "$events" || fail "$mode: missing IPv6 route"
         [ "$(grep -c '^lookup$' "$events")" = 1 ] || fail "$mode: resolved domain again after setconf"
       fi
       ;;

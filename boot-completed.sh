@@ -137,6 +137,10 @@ stop_boot_worker() {
     if worker_pid_matches "$worker_pid" "$worker_marker" "$worker_start" &&
         [ "$(cat "$worker_file" 2>/dev/null)" = "$worker_pid" ] &&
         [ "$(worker_proc_starttime "$worker_pid" 2>/dev/null || true)" = "$worker_start" ]; then
+      if [ "$worker_marker" = notif-watch ]; then
+        sh "$WGKSU" notif-stop-listener "$worker_pid" >/dev/null 2>&1 || true
+        worker_pid_matches "$worker_pid" "$worker_marker" "$worker_start" || return 0
+      fi
       if kill -KILL "$worker_pid" 2>/dev/null; then
         worker_after_kill=$(worker_proc_starttime "$worker_pid" 2>/dev/null || true)
         if [ -z "$worker_after_kill" ] || [ "$worker_after_kill" = "$worker_start" ]; then

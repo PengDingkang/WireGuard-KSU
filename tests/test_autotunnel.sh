@@ -131,7 +131,7 @@ case "$obj" in
         # Simulate cellular gateway requiring `onlink` when not in main table
         if [ "${WGKSU_TEST_REQUIRE_ONLINK:-0}" = "1" ]; then
           case "$*" in
-            *"via "*" dev rmnet_data2")
+            *"via "*" dev rmnet_data2"*)
               case "$*" in
                 *onlink*) ;;
                 *) echo "RTNETLINK answers: Network is unreachable" >&2; exit 2 ;;
@@ -172,7 +172,7 @@ case "$obj" in
           printf '%s:\tfrom all fwmark 0x0/0xffff iif lo lookup %s\n' "$def_prio" "$def_tbl"
         fi
         ;;
-      add) printf '1:\tfrom all lookup main\n' >> "$rule_file" ;;
+      add) printf '1:\t%s\n' "${*% pref 1}" >> "$rule_file" ;;
       del) : > "$rule_file" ;;
     esac
     ;;

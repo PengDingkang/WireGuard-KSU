@@ -123,17 +123,33 @@ fi
 # install binaries
 ui_print "- $install_binaries_installing"
 # overlay mount
-mkdir -p "$MODPATH/system/bin"
-cp -f "$MODPATH/wg" "$MODPATH/system/bin/"
-cp -f "$MODPATH/wgksu" "$MODPATH/system/bin/"
-# fallback: also install to data dir (works without overlay/magic mount)
-cp -f "$MODPATH/wg" "$wg_data/wg"
-cp -f "$MODPATH/wgksu" "$wg_data/wgksu"
-if ! cp -f "$MODPATH/wgksu-policy" "$wg_data/wgksu-policy" || ! chmod 755 "$wg_data/wgksu-policy" ||
-    ! cp -f "$MODPATH/scripts/tether-check.sh" "$wg_data/tether-check.sh"; then
-  abort "! Cannot install tethering helpers"
+if ! mkdir -p "$MODPATH/system/bin"; then
+  abort "! Cannot stage mounted commands"
 fi
-chmod 755 "$wg_data/wg" "$wg_data/wgksu"
+# Stage all files on their destination filesystems before replacing any live
+# command. A failed copy (e.g. a missing helper) leaves the old CLI usable.
+install_stage=$(mktemp -d "$wg_data/.install.XXXXXX") || abort "! Cannot stage commands"
+mount_stage=$(mktemp -d "$MODPATH/system/bin/.install.XXXXXX") || { rm -rf "$install_stage"; abort "! Cannot stage mounted commands"; }
+if ! cp "$MODPATH/wgksu-policy" "$MODPATH/scripts/tether-check.sh" "$MODPATH/wg" "$MODPATH/wgksu" "$install_stage/" ||
+    ! cp "$MODPATH/wg" "$MODPATH/wgksu" "$mount_stage/" ||
+    ! chmod 755 "$install_stage/wgksu-policy" "$install_stage/wg" "$install_stage/wgksu"; then
+  rm -rf "$install_stage" "$mount_stage"
+  abort "! Cannot stage WireGuard commands and helpers"
+fi
+for install_file in wgksu-policy tether-check.sh wg wgksu; do
+  if ! mv -f "$install_stage/$install_file" "$wg_data/$install_file"; then
+    rm -rf "$install_stage" "$mount_stage"
+    abort "! Cannot install $install_file"
+  fi
+done
+rmdir "$install_stage"
+for install_file in wg wgksu; do
+  mv -f "$mount_stage/$install_file" "$MODPATH/system/bin/$install_file" || {
+    rm -rf "$mount_stage"
+    abort "! Cannot install mounted $install_file"
+  }
+done
+rmdir "$mount_stage"
 # Stop old-generation daemons before the new wgksu performs PackageManager work.
 stop_old_notification_workers() {
   upgrade_proc_starttime() (
@@ -224,6 +240,10 @@ stop_old_notification_workers() {
         [ "$(upgrade_proc_starttime "$sown_proc_root" "$sown_pid" 2>/dev/null || true)" = "$sown_start" ] &&
         { upgrade_worker_matches "$sown_pid" notif-watch "$sown_start" "$sown_proc_root" ||
           upgrade_worker_matches "$sown_pid" auto-tunnel-watch "$sown_start" "$sown_proc_root"; }; then
+      if upgrade_worker_matches "$sown_pid" notif-watch "$sown_start" "$sown_proc_root"; then
+        sh "$wg_data/wgksu" notif-stop-listener "$sown_pid" >/dev/null 2>&1 || true
+        upgrade_worker_matches "$sown_pid" notif-watch "$sown_start" "$sown_proc_root" || continue
+      fi
       if kill -KILL "$sown_pid" 2>/dev/null; then
         sown_after_start=$(upgrade_proc_starttime "$sown_proc_root" "$sown_pid" 2>/dev/null || true)
         [ -z "$sown_after_start" ] || [ "$sown_after_start" = "$sown_start" ] || continue

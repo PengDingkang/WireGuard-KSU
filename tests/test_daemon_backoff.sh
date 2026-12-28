@@ -59,6 +59,31 @@ actual=$(cat "$test_tmp/supervisor.log")
 [ "$actual" = "$expected" ] || { echo "FAIL: supervisor intervals: $actual" >&2; exit 1; }
 echo 'supervisor intervals and handoff reset passed'
 
+echo 'an interrupted strict-DNS start is recovered after 60 seconds with no tunnel'
+cat > "$test_tmp/recover" <<'EOF'
+. "$TEST_LIB"
+daemon_claim_pidfile() { :; }
+daemon_with_pidfile_lock() { :; }
+daemon_keep_pidfile() { :; }
+daemon_release_pidfile() { :; }
+get_underlay_signature() { echo wifi; }
+get_underlay_fingerprint() { echo stable; }
+fake_now=0
+date() { echo "$fake_now"; }
+: > "$wg_data/.dns-pending"
+tunnel_operation() {
+  echo "$fake_now:$*" >> "$TEST_LOG"
+  rm -f "$wg_data/.dns-pending"
+}
+supervisor_wait() {
+  [ "$fake_now" -lt 120 ] || exit 1
+  fake_now=$((fake_now + $1))
+}
+auto_tunnel_watch
+EOF
+TEST_LIB="$test_tmp/lib" TEST_LOG="$test_tmp/recover.log" busybox=busybox "$test_shell" "$test_tmp/recover"
+[ "$(cat "$test_tmp/recover.log")" = '60:recover-dns' ] || exit 1
+
 echo 'supervisor CE retry backs off to 60s and delivers after unlock'
 cat > "$test_tmp/ce" <<'EOF'
 . "$TEST_LIB"
@@ -193,7 +218,7 @@ tick=0
 fake_now=1000
 date() { echo "$fake_now"; }
 get_underlay_signature() { if [ "$tick" -ge 28 ]; then echo mobile; else echo wifi; fi; }
-get_underlay_fingerprint() { if [ "$tick" -ge 28 ]; then echo c; elif [ "$tick" -ge 26 ]; then echo b; else echo a; fi; }
+get_underlay_fingerprint() { if [ "$tick" -ge 28 ]; then echo c; elif [ "$tick" -ge 26 ]; then echo b; elif [ "$tick" -ge 25 ]; then echo flushed; else echo a; fi; }
 detect_network_state() {
   net_transport=wifi; net_sim_slot=none; net_wifi_ssid=Home
   [ "$tick" -lt 26 ] || net_wifi_ssid=Cafe
@@ -212,7 +237,7 @@ EOF
 TEST_LIB="$test_tmp/lib" TEST_LOG="$test_tmp/repairs.log" busybox=busybox \
   "${WGKSU_TEST_SHELL:-sh}" "$test_tmp/repairs"
 actual=$(tr '\n' ' ' < "$test_tmp/repairs.log")
-[ "$actual" = '0:full 2:periodic 14:periodic 26:full 28:1 ' ] || { echo "FAIL: repairs: $actual" >&2; exit 1; }
+[ "$actual" = '0:full 2:periodic 14:periodic 25:periodic 26:full 28:1 ' ] || { echo "FAIL: repairs: $actual" >&2; exit 1; }
 echo 'an unrestorable endpoint route does not repair forever, a new SSID is handled at once'
 
 cat > "$test_tmp/watcher" <<'EOF'

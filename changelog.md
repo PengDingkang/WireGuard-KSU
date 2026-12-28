@@ -10,8 +10,8 @@
 ## Dual-stack tunnels
 
 - Support IPv6 addresses, endpoints and `AllowedIPs`. Adapt the MTU and TCP MSS to the current network.
-- Skip an `AllowedIPs` route that matches the network the phone is connected to, instead of failing to start.
-- Undo a failed start completely, and refuse a second tunnel that would take over the routes of a running one.
+- Install an overlapping `AllowedIPs` prefix behind the connected LAN route (metric 2000) so it takes over when the LAN disconnects. Recheck priorities when joining Wi-Fi.
+- Undo a failed start completely, and reject conflicting routes with the same prefix. Log when more specific routes take priority over another full tunnel.
 - When an endpoint's domain name moves to a new address, look it up on the physical network if the tunnel itself no longer works.
 
 ## Uninstalling

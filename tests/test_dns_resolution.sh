@@ -47,9 +47,9 @@ resolve_host() {
 ip() {
   case "$*" in
     '-4 route show table main 192.0.2.2/32') : ;;
-    '-4 route replace 192.0.2.2/32 dev wlan0') echo pinned >> "$work/events" ;;
-    '-4 route del 192.0.2.1/32') echo removed-old >> "$work/events" ;;
-    '-4 route del 192.0.2.2/32') echo rollback-new >> "$work/events" ;;
+    '-4 route add 192.0.2.2/32 dev wlan0 proto 242') echo pinned >> "$work/events" ;;
+    '-4 route del 192.0.2.1/32 proto 242') echo removed-old >> "$work/events" ;;
+    '-4 route del 192.0.2.2/32 proto 242') echo rollback-new >> "$work/events" ;;
     *) fail "unexpected ip $*" ;;
   esac
 }
@@ -80,6 +80,29 @@ printf '4 192.0.2.1\n' > "$wg_data/endpoint-routes.wg0"
 if reresolve_dns_locked wg0 >/dev/null; then fail "hid a rejected endpoint update"; fi
 grep -qx rollback-new "$work/events" || fail "new route left after wg rejected update"
 grep -qx '4 192.0.2.1' "$wg_data/endpoint-routes.wg0" || fail "old journal changed on rejection"
+
+echo "non-strict fallback uses only a temporary root policy, never main or xtables"
+# shellcheck disable=SC2317,SC2329 # Mocks used by the sourced functions.
+(
+  resolve_host() { return 1; }
+  mock_wg() { printf 'peer\t0.0.0.0/0\n'; }
+  underlay_dns_servers() { echo 192.168.1.1; }
+  get_android_rule_table() { echo wlan0; }
+  endpoint_lookup() { printf 'Name: example.invalid\nAddress: 198.51.100.33\n'; }
+  ip() { echo "$*" >> "$work/fallback"; }
+  iptables() { echo iptables >> "$work/fallback"; return 1; }
+  ip6tables() { echo ip6tables >> "$work/fallback"; return 1; }
+  [ "$(resolve_endpoint_host example.invalid)" = 198.51.100.33 ] || fail "no physical fallback"
+  cleanup_endpoint_dns_bypass
+  cat > "$work/wanted" <<'RULES'
+-4 rule add pref 0 uidrange 0-0 to 192.168.1.1/32 lookup wlan0
+-4 rule del pref 0 uidrange 0-0 to 192.168.1.1/32 lookup wlan0
+RULES
+  cmp -s "$work/fallback" "$work/wanted" || fail "fallback traffic not limited to root: $(cat "$work/fallback")"
+  printf 'root|%s\nuid4|192.168.1.1/32|wlan0\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$wg_data/.endpoint-dns-route.stale"
+  cleanup_endpoint_dns_bypass
+  [ "$(grep -c 'rule del' "$work/fallback")" -eq 2 ] || fail "stale rule not cleaned"
+)
 
 echo "active strict DNS resolves domain endpoints through the physical resolver bypass"
 : > "$wg_data/run/dns-active"
@@ -144,4 +167,37 @@ DNS_DUMP
 restore_underlay_dns || fail "restore failed unexpectedly on inconsistent readback"
 [ -s "$underlay_dns_state_file" ] || fail "discarded restore journal despite inconsistent resolver readback"
 grep -q '^v2 100 ' "$underlay_dns_state_file" || fail "did not preserve pending netId journal row"
+
+echo "Private DNS readback fails closed and retains its backup"
+private_dns_backup="$work/private_dns.backup"
+echo hostname > "$private_dns_backup"
+echo off > "$work/pdns"
+settings_fail_write=1
+settings() {
+  case "$1" in
+    get) cat "$work/pdns" ;;
+    put)
+      [ "$settings_fail_write" = 0 ] || return 0
+      printf '%s\n' "$4" > "$work/pdns" ;;
+    delete) rm -f "$work/pdns" ;;
+  esac
+}
+if restore_private_dns; then fail "discarded unverified Private DNS write"; fi
+[ -s "$private_dns_backup" ] || fail "lost Private DNS backup"
+settings_fail_write=0
+restore_private_dns || fail "failed to retry Private DNS restoration"
+[ "$(cat "$work/pdns")" = hostname ] || fail "did not restore Private DNS"
+[ ! -e "$private_dns_backup" ] || fail "retained recovered Private DNS backup"
+
+echo "The supervisor stays alive until every interrupted start and DNS journal is cleaned"
+any_running() { return 1; }
+any_autotunnel_enabled() { return 1; }
+notification_wanted() { return 1; }
+rm -f "$wg_data/run/dns-active" "$underlay_dns_state_file"
+for state in "$private_dns_backup" "$underlay_dns_state_file" "$wg_data/run/dns-active" "$wg_data/.dns-pending" "$wg_data/.starting.wg0"; do
+  : > "$state"
+  supervisor_has_work || fail "ignored $state"
+  rm -f "$state"
+done
+if supervisor_has_work; then fail "supervisor remained after cleanup"; fi
 echo "all endpoint DNS resolution tests passed"

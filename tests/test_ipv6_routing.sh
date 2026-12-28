@@ -243,7 +243,11 @@ PY
         dst="$1"
         [ -f "$main_file" ] || exit 0
         bare="${dst%/*}"
-        grep -v -E "^(${dst}|${bare}) " "$main_file" > "$main_file.tmp" || true
+        # A qualified delete only matches a route with that protocol.
+        proto=""
+        case " $* " in *" proto "*) proto="${*##*proto }"; proto=" proto ${proto%% *}" ;; esac
+        grep -E "^(${dst}|${bare}) .*$proto( |\$)" "$main_file" >/dev/null || exit 2
+        grep -v -E "^(${dst}|${bare}) .*$proto( |\$)" "$main_file" > "$main_file.tmp" || true
         mv "$main_file.tmp" "$main_file"
         ;;
     esac
@@ -261,10 +265,10 @@ PY
         ;;
       add)
         case "$*" in *' pref 1') ;; *) exit 1 ;; esac
-        printf '1:\t%s\n' "${*% pref 1}" | sed 's|/128 lookup| lookup|' >> "$rule_file"
+        printf '1:\t%s\n' "${*% pref 1}" | sed 's|/128 iif| iif|' >> "$rule_file"
         ;;
       del)
-        row=$(printf '1:\t%s' "${*% pref 1}" | sed 's|/128 lookup| lookup|')
+        row=$(printf '1:\t%s' "${*% pref 1}" | sed 's|/128 iif| iif|')
         grep -Fxq "$row" "$rule_file" || exit 1
         grep -Fvx "$row" "$rule_file" > "$rule_file.tmp" || true
         mv "$rule_file.tmp" "$rule_file"
@@ -336,11 +340,16 @@ printf 'STRICT_DNS=1\n' > "$test_data/strictdns.wg0"
 # The general rules, without the ones for the tunnel's own IPv6 DNS servers.
 policy_rules() {
   case "$1" in
-    4) grep -c '^1:.from all lookup main$' "$test_state/rules4" || true ;;
-    6) grep -c '^1:.from all fwmark 0x0/0x20000 lookup main$' "$test_state/rules6" || true ;;
+    4) grep -c '^1:.from all iif lo lookup main$' "$test_state/rules4" || true ;;
+    6) grep -c '^1:.from all fwmark 0x0/0x20000 iif lo lookup main$' "$test_state/rules6" || true ;;
   esac
 }
+printf '1:\tfrom all lookup main\n' > "$test_state/rules4"
+printf '1:\tfrom all fwmark 0x0/0x20000 lookup main\n' > "$test_state/rules6"
 run_wgksu start wg0 >/dev/null
+if grep -Eq '^1:[[:space:]]+from all (fwmark 0x0/0x20000 )?lookup main$' "$test_state"/rules[46]; then
+  fail "left a legacy unscoped policy"
+fi
 
 grep -q 'ip -4 addr add 10.0.0.2/32 dev wg0' "$ip_log" || fail "missing IPv4 address add"
 grep -q 'ip -6 addr add fd00:1234::2/128 dev wg0' "$ip_log" || fail "missing IPv6 address add (CRLF/multiline broken)"
@@ -351,7 +360,7 @@ grep -q '^::/0 dev wg0 metric 50' "$test_state/routes6.main" || fail "missing IP
 [ "$(policy_rules 4)" -eq 1 ] || fail "expected exactly 1 IPv4 pref 1 rule"
 [ "$(policy_rules 6)" -eq 1 ] || fail "expected exactly 1 IPv6 pref 1 rule"
 grep -Fxq 'DNS_SERVERS=1.1.1.1,2606:4700:4700::1111' "$test_data/run/dns-active" || fail "missing dual-stack tunnel DNS"
-grep -q '^1:.from all to 2606:4700:4700::1111 lookup main$' "$test_state/rules6" || fail "Android's marked resolver sockets skip the tunnel DNS"
+grep -q '^1:.from all to 2606:4700:4700::1111 iif lo lookup main$' "$test_state/rules6" || fail "Android's marked resolver sockets skip the tunnel DNS"
 
 echo "1a. Both soft-reboot paths recover a live link after netd flushes routes and policy"
 # The second flush models netd resetting the same tables after boot startup.
@@ -371,7 +380,7 @@ for action in start repair-routes; do
   done
   awk '
     / addr replace / { addr=NR }
-    / route replace 2001:db8::1\/128 / { pin=NR }
+    / route add 2001:db8::1\/128 / { pin=NR }
     / route add (0.0.0.0|::)\/0 / { if (!first) first=NR; last=NR }
     / rule add / && !rule { rule=NR }
     END { exit !(addr && addr < pin && pin < first && last < rule) }
@@ -387,6 +396,14 @@ assert_quiet_repair() {
   cmp -s "$test_data/error.log" "$test_tmp/before-repair" || fail "healthy repair was noisy"
 }
 
+echo "An edited config does not change the running address snapshot"
+sed -i 's/10\.0\.0\.2\/32/10.0.0.9\/32/' "$test_data/wg0.conf"
+: > "$test_state/ifaces/wg0.addr4"
+run_wgksu repair-routes wg0 >/dev/null
+grep -Fq 'inet 10.0.0.2/32' "$test_state/ifaces/wg0.addr4" || fail "did not restore started address"
+if grep -q '10.0.0.9' "$test_state/ifaces/wg0.addr4"; then fail "applied pending address edit"; fi
+sed -i 's/10\.0\.0\.9\/32/10.0.0.2\/32/' "$test_data/wg0.conf"
+
 echo "1b. A late physical default does not duplicate a live WG default"
 printf 'default via 192.168.1.1 dev wlan0 metric 500\n' >> "$test_state/routes4.main"
 assert_quiet_repair
@@ -400,7 +417,7 @@ AllowedIPs = 2001:db8::/32, fd11::/64
 EOF
 : > "$test_state/routes4.main"
 : > "$test_state/routes6.main"
-printf '%s\n' '-6 route replace 2001:db8::1/128' > "$test_state/reject-ip-prefix"
+printf '%s\n' '-6 route add 2001:db8::1/128' > "$test_state/reject-ip-prefix"
 if run_wgksu repair-routes wg0 >/dev/null; then fail "ignored failed endpoint pin"; fi
 if grep -Fxq '::/0 dev wg0 metric 50' "$test_state/routes6.main"; then fail "unprotected IPv6 full tunnel after failed pin"; fi
 if grep -Fq '2001:db8::/32 dev wg0' "$test_state/routes6.main"; then fail "unsafe subnet covers an unpinned endpoint"; fi
@@ -492,6 +509,40 @@ if grep -q '^198.51.100.10/32' "$test_state/routes4.main"; then
   fail "stopping wg1 left stale IPv4 endpoint route"
 fi
 
+[ ! -e "$test_data/run/addr.wg1" ] || fail "stop left start-time address state"
+echo "Shared endpoint pins survive until the last tunnel stops"
+sed -i 's/198.51.100.10:51820/[2001:db8::1]:51820/' "$test_data/wg1.conf"
+run_wgksu start wg1 >/dev/null
+run_wgksu stop wg1 >/dev/null
+grep -Fq '2001:db8::1/128 via fe80::1 dev wlan0' "$test_state/routes6.main" || fail "removed shared endpoint"
+
+echo "2a. Pins of a tunnel started before an upgrade are taken over, not orphaned"
+# Earlier releases neither tagged their pins nor recorded the Address.
+make_old_pin() {
+  run_wgksu start wg1 >/dev/null
+  rm "$test_data/run/addr.wg1"
+  sed -i "s|^198\\.51\\.100\\.10/32 .*|198.51.100.10 $1|" "$test_state/routes4.main"
+}
+sed -i 's/\[2001:db8::1\]:51820/198.51.100.10:51820/' "$test_data/wg1.conf"
+make_old_pin 'via 192.168.1.254 dev wlan0'
+run_wgksu repair-routes wg1 >/dev/null || fail "could not repair an old pin"
+grep -Eq '^198\.51\.100\.10/32 via 192\.168\.1\.1 dev wlan0 proto 242' "$test_state/routes4.main" ||
+  fail "old pin did not follow the network"
+run_wgksu stop wg1 >/dev/null
+make_old_pin 'via 192.168.1.254 dev wlan0'
+run_wgksu stop wg1 >/dev/null
+if grep -q '^198\.51\.100\.10' "$test_state/routes4.main"; then fail "stop orphaned an old pin"; fi
+# The same address through another tunnel, or of a new tunnel, is not ours.
+make_old_pin 'dev wg0'
+run_wgksu stop wg1 >/dev/null
+grep -Fxq '198.51.100.10 dev wg0' "$test_state/routes4.main" || fail "removed another tunnel's route"
+sed -i '/^198\.51\.100\.10 /d' "$test_state/routes4.main"
+run_wgksu start wg1 >/dev/null
+sed -i 's|^198\.51\.100\.10/32 .*|198.51.100.10 via 192.168.1.254 dev wlan0|' "$test_state/routes4.main"
+run_wgksu stop wg1 >/dev/null
+grep -Fxq '198.51.100.10 via 192.168.1.254 dev wlan0' "$test_state/routes4.main" || fail "removed a foreign route"
+sed -i '/^198\.51\.100\.10 /d' "$test_state/routes4.main"
+
 echo "2b. An AllowedIPs route never replaces a same-prefix route owned by another interface"
 cat > "$test_data/wg2.conf" <<'EOF'
 [Interface]
@@ -524,7 +575,7 @@ PublicKey = pubNew
 Endpoint = 198.51.100.31:51820
 EOF
 sed -i 's/2001:db8::1]/2001:db8::2]/' "$test_state/ifaces/wg0.wgconf"
-printf '%s\n' '-6 route replace 2001:db8::2/128' > "$test_state/reject-ip-prefix"
+printf '%s\n' '-6 route add 2001:db8::2/128' > "$test_state/reject-ip-prefix"
 if run_wgksu repair-routes wg0 >/dev/null; then fail "partial endpoint failure reported success"; fi
 rm "$test_state/reject-ip-prefix"
 grep -Fq '198.51.100.31/32 via 192.168.1.1 dev wlan0' "$test_state/routes4.main" || fail "second endpoint not pinned"
@@ -550,7 +601,7 @@ for next_action in stop refresh; do
   rm "$test_data/endpoint-routes.wg3"
   # Listener peers acquired their endpoints after startup.
   sed -i 's/^PublicKey = pub30$/&\nEndpoint = 198.51.100.30:51820/; s/^PublicKey = pub31$/&\nEndpoint = [2001:db8::30]:51820/' "$test_state/ifaces/wg3.wgconf"
-  printf '%s\n' '-6 route replace 2001:db8::30/128' > "$test_state/reject-ip-prefix"
+  printf '%s\n' '-6 route add 2001:db8::30/128' > "$test_state/reject-ip-prefix"
   if run_wgksu repair-routes wg3 >/dev/null; then fail "partial endpoint repair reported success"; fi
   rm "$test_state/reject-ip-prefix"
   grep -Fxq '4 198.51.100.30' "$test_data/endpoint-routes.wg3" || fail "missing first partial journal"
@@ -660,7 +711,7 @@ assert_setup_failure "-6 addr add fd00:1234::2/128 dev wg0" "startup failed at I
 assert_setup_failure "link set wg0 up" "startup failed at link up"
 assert_setup_failure "-4 route add 0.0.0.0/0 dev wg0" "failed to install AllowedIPs route 0.0.0.0/0"
 assert_setup_failure "-6 route add ::/0 dev wg0" "failed to install AllowedIPs route ::/0"
-assert_setup_failure "-6 rule add from all fwmark 0x0/0x20000 lookup main" "startup failed at policy routing"
+assert_setup_failure "-6 rule add from all fwmark 0x0/0x20000 iif lo lookup main" "startup failed at policy routing"
 
 rm -f "$test_state/reject-ip-prefix"
 run_wgksu start wg0 >/dev/null || fail "could not retry after transient setup failure"
@@ -716,7 +767,8 @@ grep -Fq '10.0.0.2/32' "$test_state/ifaces/wg0.addr4" || fail "partial link not 
 
 echo "10. An interrupted start past link-up is not published either"
 : > "$test_data/.starting.wg0"
-run_wgksu status | grep -Fq 'wg0 is down' || fail "interrupted transaction reported up"
+run_wgksu status > "$test_tmp/partial-status"
+grep -Fq 'wg0 is down' "$test_tmp/partial-status" || fail "interrupted transaction reported up"
 run_wgksu start wg0 >/dev/null
 [ ! -f "$test_data/.starting.wg0" ] || fail "interrupted start wasn't recovered"
 
