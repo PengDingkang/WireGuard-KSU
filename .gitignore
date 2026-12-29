@@ -1,4 +1,9 @@
 dist/
 *.zip
+*.idsig
+companion/wgksu-status.apk
+companion/wgksu-status.jks
 wg
+/wgksu-policy
+/third-party-notices.txt
 __pycache__/

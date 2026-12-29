@@ -1,3 +1,43 @@
+# WireGuard KSU v1.3.1
+
+## New per-tunnel options, off by default
+
+- **Strict DNS** (`wgksu strict-dns enable <interface>`): the whole device uses the tunnel's `DNS =` servers while it runs. When off, `DNS =` is ignored, as in v1.3.0. See the README for the device-wide effects.
+- **Sharing with hotspot and USB clients** (`wgksu share-tether enable <interface>`): clients can use the tunnel over IPv4. Their IPv6 is blocked only for a full tunnel.
+- **Auto-Tunnel**: start and stop tunnels by Wi-Fi name or active SIM, normally within about 10 seconds of a network change. Stopping a tunnel by hand pauses its rules.
+- **Status notification** (`wgksu notification enable`): installs a small companion app and removes it again when disabled. The lock screen shows no addresses or network names, and the buttons require unlocking on Android 12 and later.
+
+## Dual-stack tunnels
+
+- Support IPv6 addresses, endpoints and `AllowedIPs`. Adapt the MTU and TCP MSS to the current network.
+- Install an overlapping `AllowedIPs` prefix behind the connected LAN route (metric 2000) so it takes over when the LAN disconnects. Recheck priorities when joining Wi-Fi.
+- Undo a failed start completely, and reject conflicting routes with the same prefix. Log when more specific routes take priority over another full tunnel.
+- When an endpoint's domain name moves to a new address, look it up on the physical network if the tunnel itself no longer works.
+
+## Uninstalling
+
+- After an uninstall, restore changed Android settings and remove the companion app once the next boot has completed. Stop all tunnels before you *disable* the module: a disabled module cannot restore anything.
+
+## Boot autostart and route recovery
+
+- Add `service.sh` so Magisk also runs boot auto-start, coordinating boot stages across normal and soft reboots and honoring global and per-interface settings.
+- Automatically restore missing `AllowedIPs` routes for tunnels left running after a soft reboot during startup and subsequent network repairs, without a manual restart. Restore physical endpoint routes first so outer tunnel traffic does not loop back.
+- Avoid duplicate default routes and never overwrite routes owned by other interfaces; continue repairing unaffected prefixes and interfaces when conflicts occur, and keep already-running tunnels up with a warning if some routes cannot yet be restored.
+
+## Icons
+
+- Redesign the companion launcher icon, including adaptive and monochrome variants, and refresh the connected and disconnected status-bar icons.
+
+## WebUI privacy and layout
+
+- Enable sensitive-data masking by default with a persistent switch in Settings saved on this device. A compact top-bar icon replaces the full-width banner, showing masked, temporary or off states and a countdown for 30-second temporary views of the current section or key box that end when leaving the page.
+- Keep private/local IP ranges, ports, `ListenPort` and SIM network names visible, while showing only the leading parts of public IPv4 and IPv6 addresses (such as `203.0.•.•` and `2408:8207:••••`) and preserving `0.0.0.0/0` and `::/0`.
+- Keep keys, domain names and Wi-Fi names hidden in previews, logs, diagnostics, on-screen messages and copied text—including standalone domains and known Wi-Fi names—while leaving common file names such as `wg0.conf` and `service.sh`, recognized package names, version numbers and paths readable.
+- Known limitation: untagged historical Wi-Fi names are hidden only when they match the current Wi-Fi or rule/saved Wi-Fi settings; unrecognized older names may remain visible.
+- Show masked configuration previews by default when entering editing or switching interfaces, and keep the temporary-reveal button working after switching tabs or interfaces.
+- Keep unsaved edits only in memory for each interface when leaving editing or switching interfaces, resumable with **Continue Editing**. Warn if the configuration changed elsewhere, never write drafts to disk automatically, and block saving masked text.
+- Tidy spacing around headings (including Wi-Fi rules), cards and controls, make Wi-Fi mode options equal-sized, keep log timestamps on one line, and improve narrow, landscape and desktop layouts.
+
 # WireGuard KSU v1.3.0
 
 ## Localization and WebUI

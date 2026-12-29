@@ -11,12 +11,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
 
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y git make file shellcheck zip unzip g++-aarch64-linux-gnu
+          sudo apt-get install -y git make file shellcheck mksh zip unzip gcc-aarch64-linux-gnu
 
       - name: Read module metadata
         id: meta
@@ -26,20 +37,59 @@ jobs:
           echo "module_version=${module_version}" >> "$GITHUB_OUTPUT"
           echo "package_name=${package_name}" >> "$GITHUB_OUTPUT"
 
+      # ubuntu-latest includes Google Chrome and Chromium; export the real
+      # executable path because it may not be named `chromium`.
+      - name: Ensure browser for WebUI tests
+        run: |
+          browser=""
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              browser="$(command -v "$candidate")"
+              break
+            fi
+          done
+          if [ -z "$browser" ]; then
+            echo "No Chromium/Chrome browser found on runner" >&2
+            exit 1
+          fi
+          echo "Using browser for WebUI tests: $browser"
+          echo "CHROMIUM=$browser" >> "$GITHUB_ENV"
+
       - name: Validate and test
+        env:
+          WGKSU_REQUIRE_CHROMIUM: '1'
         run: sh scripts/ci/validate.sh
+
+      # The runner image already ships the SDK. Pin the versions that
+      # companion/README.md documents instead of the newest installed ones.
+      - name: Ensure Android build packages
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar" &&
+            test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ||
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.14.1'
 
       - name: Build wg tool for aarch64
         run: sh scripts/ci/build-wg.sh
 
       - name: Create module package
+        env:
+          # Pull requests have no signing key. Never publish this APK.
+          ALLOW_TEST_APK_SIGNING: '1'
         run: sh scripts/ci/package-module.sh "dist/${{ steps.meta.outputs.package_name }}"
 
       - name: Verify package contents
         run: sh scripts/ci/verify-package.sh "dist/${{ steps.meta.outputs.package_name }}"
 
       - name: Upload package artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: ${{ steps.meta.outputs.package_name }}
           path: dist/${{ steps.meta.outputs.package_name }}

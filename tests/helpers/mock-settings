@@ -1,0 +1,16 @@
+#!/bin/sh
+state="$WGKSU_TEST_STATE/settings"
+mkdir -p "$state"
+case "$1" in
+  get)
+    if [ -f "$state/$2.$3" ]; then cat "$state/$2.$3"
+    else
+      case "$3" in
+        private_dns_mode) echo opportunistic ;;
+        system_locales) echo "${WGKSU_TEST_LOCALE:-en-US}" ;;
+        *) echo null ;;
+      esac
+    fi ;;
+  put) printf '%s\n' "$4" > "$state/$2.$3" ;;
+  delete) rm -f "$state/$2.$3" ;;
+esac

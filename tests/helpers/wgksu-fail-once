@@ -7,6 +7,10 @@ case "${1:-}" in
       count=$(cat "$WGKSU_TEST_COUNT_FILE")
     count=$((count + 1))
     printf '%s\n' "$count" > "$WGKSU_TEST_COUNT_FILE"
+    case "${WGKSU_TEST_START_RC:-}" in
+      3) echo 'live tunnel, deferred route repair' >&2; exit 3 ;;
+      1) exit 1 ;;
+    esac
     [ "$count" -gt 1 ]
     ;;
   status)

@@ -45,9 +45,11 @@ KernelSU requires an available mounting metamodule. See [Optional shell command 
 - Supports common fields from the standard wg-quick configuration format
 - Automatically starts configured interfaces at boot
 - Shows interface status and IP in the KSU module list
-- Installer messages, module description, and `wgksu` CLI status messages follow the system language (English and Russian; other languages fall back to English)
+- Installer messages, module description, and `wgksu` CLI status messages follow the system language (English, Russian, and Simplified Chinese; other languages fall back to English)
 - Pins WireGuard endpoint routes to the underlying physical network to avoid routing outer WireGuard UDP traffic through another VPN/TUN
 - Repairs endpoint routes after network rebuilds, improving recovery after Wi-Fi/mobile network changes
+- Optional Auto-Tunnel starts and stops tunnels by Wi-Fi name or active SIM
+- Optional per-tunnel strict DNS and sharing with hotspot/USB clients (both off by default)
 - Optional Stay Awake mode keeps WireGuard reachable while the screen is off, at the cost of increased battery use
 
 ## Requirements
@@ -86,6 +88,10 @@ Run these commands in a root shell (run `su` first). Full paths work whether com
 /data/adb/wireguard/wgksu disable            # Disable boot auto-start
 /data/adb/wireguard/wgksu stay-awake enable wg0   # Hold a wakelock and enable Wi-Fi hi-perf while wg0 is running
 /data/adb/wireguard/wgksu stay-awake disable wg0  # Disable Stay Awake for wg0
+/data/adb/wireguard/wgksu strict-dns enable wg0   # Apply wg0's DNS = to the whole device (see Strict DNS)
+/data/adb/wireguard/wgksu share-tether enable wg0 # Let hotspot/USB clients use wg0 (see Sharing)
+/data/adb/wireguard/wgksu auto-tunnel-resume wg0  # Resume Auto-Tunnel after a manual stop
+/data/adb/wireguard/wgksu dns-status         # Show which tunnel manages DNS
 /data/adb/wireguard/wgksu genkey             # Generate a new keypair
 ```
 
@@ -118,10 +124,51 @@ When mounting is off, use full paths in the terminal:
 
 The module always calls its tools from `/data/adb/wireguard/` and does not depend on the system command path.
 
+### Status notification and network changes
+
+The notification checks network and interface state independently. “Network” shows
+the underlay network detected by Android, and “Connected” means the tunnel interface
+is up. Check access to a resource routed through the tunnel to verify forwarding.
+
+Status notifications are off by default. `/data/adb/wireguard/wgksu notification enable`
+installs a small companion app (`io.github.pengdingkang.wgstatus`) and turns them on; if
+the app cannot be installed, notifications stay off. `notification disable` stops them and
+uninstalls the app. `notification status` shows the saved preference. Android's own
+notification permission must be allowed as well. The notification returns after the primary
+user's first unlock following a reboot.
+
+The lock screen only shows whether the tunnel is connected, without addresses, DNS servers
+or network names. On Android 12 and later the buttons require unlocking the device.
+**Stop** pauses Auto-Tunnel only for the tunnels that were running.
+
+Notification actions require a working `inotifyd` (BusyBox or Android). Without it, enabling
+notifications fails; previously enabled notifications show status only.
+
+After switching Wi-Fi/mobile data, run these commands in a root shell:
+
+```sh
+/data/adb/wireguard/wgksu net-info          # Transport, SSID and SIM information
+/data/adb/wireguard/wg show wg0 transfer   # Cumulative received/sent bytes per peer
+```
+
+Replace `wg0` with your interface. Compare `transfer` before and after accessing a
+resource through the tunnel; successful access and increasing received bytes help
+confirm recovery. To check the pinned route for a peer whose current IPv4 endpoint
+is `198.51.100.10:51820`, for example, inspect the `dev` in
+`ip -4 route show table main 198.51.100.10/32`. `/data/adb/wireguard/wgksu notification sync`
+only reads state and refreshes the notification.
+
+### WebUI masking
+
+Masking is on by default. It hides keys, Wi-Fi names, domains and parts of public IP addresses
+in previews and logs. **Reveal 30s** affects only the current section. Settings remembers the
+masking preference on this device. The editor and files on disk contain real values. Check
+screenshots and logs before sharing: private addresses, ports and some free text remain visible.
+
 ### Logs
 
 The WebUI **Runtime Log** shows a shared log for all interfaces, including boot startup, route maintenance, warnings, and errors. `wg0 up` indicates a successful interface start, not an error. When there are no entries, the UI shows **No log entries**.
-The UI displays the latest 50 lines. Clearing the log removes runtime entries for all interfaces.
+The UI displays the latest 100 lines. Clearing the log removes runtime entries for all interfaces.
 
 To preserve existing entries and compatibility with running scripts, the log path remains `/data/adb/wireguard/error.log`.
 Boot startup appends command stdout and stderr to this file. Commands run manually still print to the invoking terminal or WebUI; only explicitly logged messages are written to the runtime log.
@@ -137,7 +184,7 @@ Configuration files are stored in `/data/adb/wireguard/` and use the standard Wi
 [Interface]
 PrivateKey = YOUR_PRIVATE_KEY
 Address = 10.0.0.2/24
-DNS = 1.1.1.1
+DNS = 10.0.0.1
 MTU = 1420
 
 [Peer]
@@ -147,16 +194,106 @@ AllowedIPs = 10.0.0.0/24
 PersistentKeepalive = 25
 ```
 
+`DNS =` is ignored unless [strict DNS](#strict-dns) is enabled for the tunnel. With strict DNS
+the server must be covered by a peer's `AllowedIPs`: the example only routes `10.0.0.0/24`, so
+`1.1.1.1` would not work there without adding `1.1.1.1/32`.
+
 Multiple configuration files are supported (`wg0.conf`, `wg1.conf`, and so on); each file corresponds to one interface.
+The interface names `conf` and `log`, and names ending in `.conf` or `.ssids`, are reserved.
 
 Common WireGuard fields used by `wg setconf`, along with `Address`, `DNS`, and `MTU`, are supported.
 The module does not run wg-quick `PreUp`, `PostUp`, `PreDown`, or `PostDown` hooks, and does not implement the `Table` or `SaveConfig` options. Do not rely on these options for additional network setup.
+
+If an `AllowedIPs` prefix matches the connected LAN (for example, both use `192.168.1.0/24`),
+the module installs the tunnel route behind the local route with metric 2000. The tunnel route
+takes over when the LAN disconnects. After editing `Address`, restart the tunnel to apply it.
+
+### Strict DNS
+
+Strict DNS is a per-tunnel setting and **off by default**; `DNS =` is then ignored. Enable it in
+the WebUI or with `wgksu strict-dns enable wg0`. It applies at the next start of the tunnel.
+
+While a tunnel with strict DNS runs, it affects the **whole device**, also for a split tunnel:
+
+- Every physical network uses the tunnel's DNS servers instead of the carrier's or router's.
+- TCP/UDP 53 to other servers is redirected to the tunnel's DNS, or rejected if the kernel has no
+  NAT for that address family. TCP/UDP 853 (DoT/DoQ) is rejected. With only IPv4 servers
+  configured, DNS over IPv6 is rejected, and the other way round. AAAA answers are not affected.
+- Android Private DNS is turned off only if it is set to a hostname. "Automatic" is left alone.
+- The packet filters exempt loopback, multicast and interfaces named `tun*`. Not all VPNs
+  use such names. Even on `tun0`, another VPN app can lose DNS when the device-wide
+  resolver changes or the tunnel's DNS server cannot be reached.
+
+Requirements: at most 4 servers, a tunnel `Address` of the same family, servers covered by
+`AllowedIPs`, and no peer endpoint on UDP port 53 or 853. Names in `DNS =` are search domains;
+they are ignored with a warning. If the setup fails, the tunnel does not start, and the log says
+why. With several such tunnels, the first one by filename manages DNS.
+
+Stopping the last one restores the previous DNS servers, search domains and Private DNS. Apps with
+built-in DNS over HTTPS (port 443) are not covered; turn that off in the app. The first lookup of a
+hostname endpoint happens before the tunnel exists and uses the physical network.
+
+### Sharing with hotspot and USB clients
+
+By default, tunnels are not available to devices connected through Wi-Fi hotspot, USB or Bluetooth
+tethering. Enable sharing per tunnel in the WebUI or with `wgksu share-tether enable wg0`; it
+applies immediately. **Clients can then reach every network behind that tunnel, with the phone's
+address.** Do not enable it for a tunnel into a private network if you share your hotspot.
+
+| Tunnel | IPv4 of the clients | IPv6 of the clients |
+| --- | --- | --- |
+| IPv4 default route (`0.0.0.0/0`) | Only through the tunnel | Blocked |
+| Only an IPv6 default route (`::/0`) | Tunnel networks through the tunnel, the rest directly | Blocked |
+| Split tunnel | Tunnel networks through the tunnel, the rest directly | Unchanged |
+
+Clients never get IPv6 through the tunnel, so it is blocked when it would bypass a full tunnel.
+The phone's own IPv6 is not affected. A newly enabled hotspot is normally picked up within about 10
+seconds and at the latest after about a minute. Until then its clients use the normal connection.
+
+Hardware tethering offload is turned off while a shared tunnel runs, because it bypasses the
+firewall, and is restored afterwards. On some devices, eBPF tethering acceleration may still bypass
+the rules; this has not been tested on real devices.
+
+To check from a client, compare `curl -4 --max-time 10 https://api64.ipify.org` with the tunnel
+running and stopped. `sh /data/adb/wireguard/tether-check.sh` in a root shell on the phone prints a
+report without addresses, keys or network names.
+
+### Auto-Tunnel
+
+Auto-Tunnel starts and stops a tunnel when the network changes. Set it up per tunnel on the WebUI's
+Auto-Tunnel page. It normally reacts within about 10 seconds.
+
+| Network | Rule |
+| --- | --- |
+| Wi-Fi | Ignore, Always start, Always stop, Exclude (stop on listed networks, start on others), Include (start on listed networks, stop on others) |
+| SIM 1 / SIM 2 | On, Off or Ignore while that SIM provides mobile data |
+
+Exclude and Include do nothing while Android hides the Wi-Fi name. Stopping a tunnel by hand pauses
+its rules, until you start it by hand or choose **Resume Auto-Tunnel** (`wgksu auto-tunnel-resume wg0`).
+A manual start is refused on a network where the rules say to stop.
+
+The rules are stored in `/data/adb/wireguard/autotunnel.wg0`, the Wi-Fi names in
+`autotunnel.wg0.ssids`, one per line:
+
+```sh
+AUTOTUNNEL_ENABLED=1
+WIFI_MODE=exclude   # ignore, always_on, always_off, exclude or include
+MOBILE_SIM1=on      # on, off or ignore
+MOBILE_SIM2=ignore
+```
+
+### Disabling or uninstalling the module
+
+Strict DNS and sharing can change two Android settings while a tunnel runs: Private DNS and hardware
+tethering offload. **Stop all tunnels before you disable the module.** A disabled module does not run,
+so it cannot restore them until it is enabled again. After uninstalling, they are restored and the
+companion app is removed shortly after the next boot. Configurations in `/data/adb/wireguard/` are kept.
 
 ### Endpoint route pinning
 
 When starting an interface, the module waits for a physical network and DNS to become available, then adds a more specific host route for each peer `Endpoint`. This directs WireGuard's outer UDP traffic through the physical network (preferring `wlan`, then `eth`, then mobile networks) and prevents another Android VPN/TUN from capturing the endpoint traffic.
 
-If Android rebuilds the network after the screen turns off, Wi-Fi toggles, or mobile network changes, the module periodically checks the underlying route for each running peer endpoint and re-pins it if the route is missing or points to the wrong device. This lightweight check runs about every 30 seconds by default and does not perform DNS queries.
+If Android rebuilds the network after the screen turns off, Wi-Fi toggles, or mobile network changes, the module periodically checks the underlying route for each running peer endpoint and re-pins it if the route is missing or points to the wrong device. This lightweight check runs every 10 to 30 seconds while a tunnel is up and does not perform DNS queries.
 
 For domain endpoints, the DNS re-resolve loop handles changes in DNS results. Its default interval is 120 seconds and can be shortened in the WebUI DNS re-resolve settings; shorter intervals increase wakeups and DNS queries while the screen is off.
 
@@ -217,3 +354,5 @@ repository. The first verified stable release creates `update.json` if needed.
 This project (module scripts and WebUI) is licensed under the [MIT License](LICENSE).
 
 The `wg` tool is built by CI from [wireguard-tools](https://git.zx2c4.com/wireguard-tools) and is subject to [GPL-2.0](https://git.zx2c4.com/wireguard-tools/about/).
+The static build links glibc. Its version and LGPL-2.1 text are included in `third-party-notices.txt`.
+Run `scripts/ci/build-wg.sh` before packaging, or supply the target `WG_GLIBC_VERSION` for a prebuilt binary.

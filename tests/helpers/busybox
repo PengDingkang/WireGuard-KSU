@@ -6,7 +6,11 @@ case "${1:-}" in
     ;;
   flock)
     shift
-    if [ "${WGKSU_TEST_BUSYBOX_SH:-0}" != "1" ]; then
+    busybox_child=0
+    for flock_arg do [ "$flock_arg" = sh ] && busybox_child=1; done
+    if [ "${WGKSU_TEST_BUSYBOX_SH:-0}" != "1" ] &&
+        [ "$busybox_child" != 1 ] &&
+        [ "${WGKSU_TEST_ALLOW_DIRECT_FLOCK:-0}" != "1" ]; then
       echo "flock was not launched through BusyBox sh" >&2
       exit 1
     fi
@@ -15,6 +19,11 @@ case "${1:-}" in
   sh)
     shift
     export WGKSU_TEST_BUSYBOX_SH=1
+    # Standalone ash selects its applets when the shell starts. Record the
+    # inherited value before the tunnel worker can change its own environment.
+    if [ "${2:-}" = tunnel-operation ] && [ -n "${WGKSU_TEST_TUNNEL_ENV:-}" ]; then
+      printf '%s\n' "${ASH_STANDALONE:-unset}" >> "$WGKSU_TEST_TUNNEL_ENV"
+    fi
     exec sh "$@"
     ;;
   *)

@@ -1,8 +1,11 @@
 #!/bin/sh
+# shellcheck disable=SC2016 # single-quoted bodies are run by "$test_shell" -c
 
 set -eu
 
 repo_dir=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+# Run product scripts under the shell being tested (defaults to sh).
+test_shell=${WGKSU_TEST_SHELL:-sh}
 test_tmp=$(mktemp -d)
 test_data="$test_tmp/data"
 test_module="$test_tmp/modules/WireGuard-KSU"
@@ -91,7 +94,7 @@ export WGKSU_SELF
 lock_file="$test_data/endpoint-routes.wg1.lock.fd"
 
 echo "normal acquire/release"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   test -f "$wg_data/endpoint-routes.wg1.lock.fd"
@@ -105,7 +108,7 @@ echo "delayed holder initialization is tolerated"
 WGKSU_TEST_REAL_HOLDER="$test_holder"
 WGKSU_TEST_HOLDER_DELAY=1.5
 export WGKSU_TEST_REAL_HOLDER WGKSU_TEST_HOLDER_DELAY
-sh -c '
+"$test_shell" -c '
   . "$1"
   wgksu_self="$2"
   acquire_endpoint_routes_lock delayed
@@ -117,14 +120,14 @@ echo "holder initialization timeout cannot orphan the kernel lock"
 WGKSU_TEST_HOLDER_HANG_AFTER_LOCK=1
 WGKSU_TEST_HOLDER_PID_FILE="$wedged_holder_pid_file"
 export WGKSU_TEST_HOLDER_HANG_AFTER_LOCK WGKSU_TEST_HOLDER_PID_FILE
-if sh -c '
+if "$test_shell" -c '
   . "$1"
   wgksu_self="$2"
   acquire_endpoint_routes_lock wedged
 ' sh "$test_lib" "$test_wedged_holder"; then
   fail "wedged holder unexpectedly initialized"
 fi
-if ! sh -c '
+if ! "$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wedged
   release_endpoint_routes_lock
@@ -135,7 +138,7 @@ unset WGKSU_TEST_HOLDER_HANG_AFTER_LOCK WGKSU_TEST_HOLDER_PID_FILE
 
 echo "concurrent callers serialize"
 holder_ready="$test_tmp/holder-ready"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   : > "$2"
@@ -144,7 +147,7 @@ sh -c '
 ' sh "$test_lib" "$holder_ready" &
 holder_pid=$!
 wait_for_file "$holder_ready"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   release_endpoint_routes_lock
@@ -154,7 +157,7 @@ holder_pid=""
 
 echo "TERM releases the kernel lock"
 holder_ready="$test_tmp/term-ready"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   : > "$2"
@@ -165,7 +168,7 @@ wait_for_file "$holder_ready"
 kill -TERM "$holder_pid"
 wait "$holder_pid" 2>/dev/null || true
 holder_pid=""
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   release_endpoint_routes_lock
@@ -173,7 +176,7 @@ sh -c '
 
 echo "SIGKILL releases the kernel lock without owner recovery"
 holder_ready="$test_tmp/kill-ready"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   : > "$2"
@@ -184,7 +187,7 @@ wait_for_file "$holder_ready"
 kill -KILL "$holder_pid"
 wait "$holder_pid" 2>/dev/null || true
 holder_pid=""
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   release_endpoint_routes_lock
@@ -195,7 +198,7 @@ assert_not_exists "$test_data/endpoint-routes.wg1.lock.reclaim"
 echo "concurrent callers proceed after SIGKILL"
 contender_pids=""
 for _ in 1 2 3 4; do
-  sh -c '
+  "$test_shell" -c '
     . "$1"
     acquire_endpoint_routes_lock wg1
     sleep 0.1
@@ -209,7 +212,7 @@ done
 
 echo "live holder is never bypassed"
 holder_ready="$test_tmp/live-ready"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
   : > "$2"
@@ -217,11 +220,11 @@ sh -c '
 ' sh "$test_lib" "$holder_ready" &
 holder_pid=$!
 wait_for_file "$holder_ready"
-sh -c '
+"$test_shell" -c '
   . "$1"
   cleanup_boot_endpoint_routes_locks
 ' sh "$test_lib"
-if sh -c '
+if "$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock wg1
 ' sh "$test_lib"; then
@@ -241,7 +244,7 @@ mkdir "$legacy_empty" "$legacy_partial" "$legacy_reclaim" "$legacy_nonempty"
 printf '%s\n' "partial-owner" > "$legacy_partial/owner"
 printf '%s\n' "partial-reclaimer" > "$legacy_reclaim/owner"
 : > "$legacy_nonempty/unexpected"
-sh -c '
+"$test_shell" -c '
   . "$1"
   cleanup_boot_endpoint_routes_locks
 ' sh "$test_lib"
@@ -251,7 +254,7 @@ assert_not_exists "$legacy_reclaim"
 assert_exists "$legacy_nonempty/unexpected"
 
 echo "legacy debris cannot block the new lock path"
-sh -c '
+"$test_shell" -c '
   . "$1"
   acquire_endpoint_routes_lock nonempty
   release_endpoint_routes_lock
@@ -259,7 +262,7 @@ sh -c '
 assert_exists "$test_data/endpoint-routes.nonempty.lock.fd"
 
 echo "system flock is used when BusyBox omits the applet"
-sh -c '
+"$test_shell" -c '
   . "$1"
   busybox="$2"
   acquire_endpoint_routes_lock system-fallback
@@ -276,7 +279,7 @@ printf '%s\n' \
   "[Peer]" \
   "PublicKey = test-public-key" \
   "Endpoint = 192.0.2.1:51820" > "$valid_conf"
-if sh -c '
+if "$test_shell" -c '
   . "$1"
   ip_add_marker="$2"
   conf_path="$3"
@@ -300,7 +303,7 @@ else
 fi
 
 echo "start command preserves startup failures"
-if sh "$test_holder" start missing > "$test_tmp/start-missing-output"; then
+if "$test_shell" "$test_holder" start missing > "$test_tmp/start-missing-output"; then
   fail "start command hid wg_up failure"
 fi
 grep -q "config not found" "$test_tmp/start-missing-output" ||
