@@ -7,3 +7,4 @@ wg
 /wgksu-policy
 /third-party-notices.txt
 __pycache__/
+.local/
