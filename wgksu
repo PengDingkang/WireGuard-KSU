@@ -26,6 +26,8 @@ ip() {
 
 wg_data="/data/adb/wireguard"
 wg_module="/data/adb/modules/WireGuard-KSU"
+# An installed update waits here until the next boot.
+wg_module_update="/data/adb/modules_update/WireGuard-KSU"
 autostart_file="$wg_data/autostart"
 stay_awake_file="$wg_data/stayawake"
 stay_awake_wakelock_state="$wg_data/run/stayawake.wakelock"
@@ -2000,14 +2002,20 @@ cleanup_dns_redirect() {
       [ ! -f "$private_dns_backup" ] && [ ! -f "$underlay_dns_state_file" ] &&
       [ ! -f "$wg_data/run/dns-policy-rules" ]; then return 0; fi
   cleanup_rc=0
-  restore_underlay_dns || cleanup_rc=1
+  # Flush the resolver caches only if this pass changes what apps resolve
+  # with. A journal row that is only waiting must not flush every network.
+  dns_changed=0
+  if [ -f "$wg_data/run/dns-active" ] || [ -f "$wg_data/.dns-pending" ] ||
+      [ -f "$private_dns_backup" ] || [ -f "$wg_data/run/dns-policy-rules" ]; then dns_changed=1; fi
+  restore_written=$(restore_underlay_dns) || cleanup_rc=1
+  [ -z "$restore_written" ] || dns_changed=1
   restore_private_dns || cleanup_rc=1
   for cf in 4 6; do
     dns_restore_table "$cf" nat remove || cleanup_rc=1
     dns_restore_table "$cf" filter remove || cleanup_rc=1
   done
   remove_dns_policy_rules || cleanup_rc=1
-  flush_android_dns_cache
+  [ "$dns_changed" = 0 ] || flush_android_dns_cache
   [ "$cleanup_rc" = 0 ] || { wg_log dns "DNS cleanup incomplete; retry stop"; return 1; }
   rm -f "$wg_data/run/dns-active" "$wg_data/run/dns-rules" "$wg_data/.dns-pending"
 }
@@ -2244,6 +2252,29 @@ dns_list_within() (
   done
 )
 
+# Whether the resolver list $1 is still what this module wrote: $2 installed,
+# $3 previously installed, $4 what was read back after the last write ("-"
+# if the resolver kept no server). After a readback only exact lists count,
+# because a subset of the tunnel servers can be a newer network
+# configuration. Without one, e.g. after an interrupted write, a truncated
+# copy counts too.
+dns_row_owned() {
+  if [ -n "$4" ]; then
+    dns_lists_equal "$1" "$2" || dns_lists_equal "$1" "$4" ||
+      { [ "$3" != - ] && dns_lists_equal "$1" "$3"; }
+  else
+    dns_list_within "$1" "$2" || dns_list_within "$1" "$3"
+  fi
+}
+
+# netd keeps at most four servers (MAXNS), in the order given. A longer
+# restore target is complete once its first four servers are back.
+dns_restore_verified() {
+  dns_lists_equal "$1" "$2" && return 0
+  dv_head=$(printf '%s\n' "$2" | awk -F, 'NF > 4 {print $1 "," $2 "," $3 "," $4}')
+  [ -n "$dv_head" ] && dns_lists_equal "$1" "$dv_head"
+}
+
 ensure_underlay_dns() {
   find_active_dns_targets || return 1
   if ! apply_resolver_policy; then
@@ -2254,7 +2285,9 @@ ensure_underlay_dns() {
 }
 
 # Journal: v2 netId bootId iface original-servers domains installed-servers
-# previous-installed (or observed readback) [original-LinkProperties-servers].
+# previous-installed original-LinkProperties-servers [readback]. The readback
+# is what the resolver showed after this module's last write ("-": no
+# server); it is absent while a write has not been verified yet.
 # Persist before writing Binder so even a partial transaction can be undone.
 apply_resolver_policy() (
   [ -n "$active_dns_all" ] || return 0
@@ -2277,13 +2310,16 @@ $row
 EOF_ROW
     fi
     saved=$(awk -v id="$id" -v boot="$boot" -v iface="$iface" '
-      $1=="v2" && $2==id && $3==boot && $4==iface {print $5,$6,$7,$8,$9}
+      $1=="v2" && $2==id && $3==boot && $4==iface {print $5,$6,$7,$8,$9,$10}
     ' "$underlay_dns_state_file" 2>/dev/null)
-    prev="" earlier=""
-    read -r orig orig_domains prev earlier orig_lp <<EOF_SAVE
+    prev="" earlier="" readback=""
+    read -r orig orig_domains prev earlier orig_lp readback <<EOF_SAVE
 $saved
 EOF_SAVE
-    if [ "$sdk" = 28 ] || [ -z "$saved" ] || { ! dns_lists_equal "$current" "$prev" && ! dns_lists_equal "$current" "$earlier"; }; then
+    if [ "$sdk" = 28 ] || [ -z "$saved" ] ||
+        { ! dns_lists_equal "$current" "$prev" &&
+          { [ "$earlier" = - ] || ! dns_lists_equal "$current" "$earlier"; } &&
+          { [ -z "$readback" ] || ! dns_lists_equal "$current" "$readback"; }; }; then
       # OEMs can append servers not present in LinkProperties. Preserve
       # netd's actual list, and record the link list separately so we can
       # tell whether DHCP changed it before the tunnel stopped.
@@ -2308,20 +2344,23 @@ EOF_NETWORKS
   # a server list to MAXNS, or ConnectivityService may race the transaction.
   if [ "$sdk" != 28 ] && [ -n "$verify_ids" ]; then
     dump=$(dumpsys dnsresolver 2>/dev/null | dnsresolver_networks)
+    verify_failed=0
     for id in $verify_ids; do
       actual=$(printf '%s\n' "$dump" | awk -v id="$id" '$1==id {print $3; exit}')
+      # Record what the network really uses now, even no server at all, so
+      # that restore recognizes it. A list that is not ours is a newer DHCP
+      # configuration: leave it.
+      if [ "$actual" = - ] || dns_list_within "$actual" "$active_dns_all"; then
+        awk -v id="$id" -v actual="$actual" '$1=="v2" && $2==id {$10=actual} {print}' \
+          "$underlay_dns_state_file" > "$underlay_dns_state_file.tmp" &&
+          mv -f "$underlay_dns_state_file.tmp" "$underlay_dns_state_file"
+      fi
       if ! dns_lists_equal "$actual" "$active_dns_all"; then
         wg_log dns "netId $id did not retain the complete configured DNS list"
-        # Record what the network really uses now, so restore recognizes it.
-        # A list that is not ours is a newer DHCP configuration: leave it.
-        if dns_list_within "$actual" "$active_dns_all"; then
-          awk -v id="$id" -v actual="$actual" '$1=="v2" && $2==id {$8=actual} {print}' \
-            "$underlay_dns_state_file" > "$underlay_dns_state_file.tmp" &&
-            mv -f "$underlay_dns_state_file.tmp" "$underlay_dns_state_file"
-        fi
-        return 1
+        verify_failed=1
       fi
     done
+    [ "$verify_failed" = 0 ] || return 1
   fi
 )
 
@@ -2339,7 +2378,8 @@ restore_underlay_dns() (
   failed=0
   while IFS= read -r state_line; do
     [ -n "$state_line" ] || continue
-    read -r tag id epoch iface orig domains want previous orig_lp <<EOF_STATE
+    readback=""
+    read -r tag id epoch iface orig domains want previous orig_lp readback <<EOF_STATE
 $state_line
 EOF_STATE
     if [ "$tag" != v2 ] || [ "$epoch" != "$boot" ]; then continue; fi
@@ -2361,6 +2401,10 @@ EOF_LINK
     if [ "$sdk" = 28 ]; then
       # LinkProperties are authoritative on Android 9; do not restore a
       # snapshot onto a disappeared/reused netId.
+      if [ -z "$row" ] && [ -n "$networks" ]; then
+        wg_log dns "netId $id no longer exists; nothing to restore"
+        continue
+      fi
       if [ -z "$row" ] || [ "$lp_servers" = '?' ]; then
         # Resolver/link state is transient during a handoff.  Do not discard
         # the only copy of the user's DNS configuration here.
@@ -2369,20 +2413,33 @@ EOF_LINK
       fi
       params=-
     else
-      row=$(printf '%s\n' "$dump" | awk -v id="$id" '$1==id {print $3,$4,$5; exit}')
-      if [ -z "$row" ]; then
+      dns_row=$(printf '%s\n' "$dump" | awk -v id="$id" '$1==id {print $3,$4,$5; exit}')
+      if [ -z "$dns_row" ]; then
+        # netd removes a network's resolver together with the network, and
+        # netIds are not reused until they wrap around. Keep the row only
+        # while the connectivity dump still lists the network.
+        if [ -z "$row" ] && [ -n "$dump" ]; then
+          wg_log dns "netId $id no longer exists; nothing to restore"
+          continue
+        fi
         printf '%s\n' "$state_line" >> "$pending_state_file"
         continue
       fi
       read -r current search params <<EOF_CURRENT
-$row
+$dns_row
 EOF_CURRENT
       if dns_lists_equal "$current" "$orig" && [ "$search" = "$domains" ]; then continue; fi
-      # If Android already replaced our values, its newer config wins and
-      # there is nothing left to undo.
-      if ! dns_list_within "$current" "$want" && ! dns_list_within "$current" "$previous"; then
-        # The resolver has a newer, unrelated configuration. Keep the journal
-        # until a later recovery pass can distinguish a handoff from a change.
+      # Never write over a list this module did not write. If the network's
+      # own configuration changed since the injection and the resolver
+      # follows it, Android has taken over and there is nothing left to
+      # undo. Otherwise keep the journal until a later recovery pass can
+      # distinguish a handoff from a change.
+      if ! dns_row_owned "$current" "$want" "$previous" "$readback"; then
+        if [ -n "$orig_lp" ] && [ "$orig_lp" != '?' ] && [ "$lp_servers" != '?' ] &&
+            ! dns_lists_equal "$lp_servers" "$orig_lp" && dns_lists_equal "$current" "$lp_servers"; then
+          wg_log dns "netId $id uses its new network DNS; nothing to restore"
+          continue
+        fi
         printf '%s\n' "$state_line" >> "$pending_state_file"
         continue
       fi
@@ -2394,17 +2451,20 @@ EOF_CURRENT
       orig=$lp_servers; domains=$lp_domains
     fi
     if dnsresolver_set_servers "$id" "$orig" "$domains" "$params" "$tr" "$metered" "$iface"; then
+      # Tell the caller that the resolver changed, so it flushes the caches.
+      echo written
       # Pie only exposes the original link configuration, not the effective
       # resolver. From Android 10 on, require a matching post-write dump.
       [ "$sdk" != 28 ] || continue
-      row=$(dumpsys dnsresolver 2>/dev/null | dnsresolver_networks | awk -v id="$id" '$1==id {print $3,$4; exit}')
+      dns_row=$(dumpsys dnsresolver 2>/dev/null | dnsresolver_networks | awk -v id="$id" '$1==id {print $3,$4; exit}')
       read -r actual search <<EOF_RESTORED
-$row
+$dns_row
 EOF_RESTORED
-      if dns_lists_equal "$actual" "$orig" && [ "$search" = "$domains" ]; then continue; fi
-      if dns_list_within "$actual" "$orig"; then
-        # Also recognize a truncated restoration on the next attempt.
-        state_line="v2 $id $epoch $iface $orig $domains $want $actual ${orig_lp:-?}"
+      if dns_restore_verified "$actual" "$orig" && [ "$search" = "$domains" ]; then continue; fi
+      if [ "$actual" = - ] || dns_list_within "$actual" "$orig"; then
+        # Also recognize a truncated restoration, even one that kept no
+        # server at all, on the next attempt.
+        state_line="v2 $id $epoch $iface $orig $domains $want $previous ${orig_lp:-?} $actual"
       fi
     fi
     failed=1
@@ -3948,18 +4008,25 @@ load_status_strings() {
 
   status_running="Running"
   status_stopped="Stopped"
-  status_strings="$wg_module/translations/$status_locale/strings.sh"
-  # During an upgrade the active module may still contain the previous
-  # translation set (for example no zh directory).  Always fall back to the
-  # bundled English strings instead of leaving CLI messages empty.
-  if [ ! -f "$status_strings" ]; then
-    status_locale=en
-    status_strings="$wg_module/translations/en/strings.sh"
-  fi
-  if [ -f "$status_strings" ]; then
+  # The installer replaces this CLI at once, but the active module keeps the
+  # previous release's translations until the next boot. Read the staged
+  # update's strings while it exists. English is loaded first, so a key that
+  # a translation lacks prints in English instead of as an empty message.
+  status_dir="$wg_module/translations"
+  [ ! -f "$wg_module_update/translations/en/strings.sh" ] || status_dir="$wg_module_update/translations"
+  if [ -f "$status_dir/en/strings.sh" ]; then
     # shellcheck source=translations/en/strings.sh
     # shellcheck disable=SC1090
-    . "$status_strings"
+    . "$status_dir/en/strings.sh"
+  fi
+  if [ "$status_locale" != en ]; then
+    if [ -f "$status_dir/$status_locale/strings.sh" ]; then
+      # shellcheck source=translations/en/strings.sh
+      # shellcheck disable=SC1090
+      . "$status_dir/$status_locale/strings.sh"
+    else
+      status_locale=en
+    fi
   fi
   status_locale_loaded=1
 }
@@ -5641,6 +5708,7 @@ auto_tunnel_watch() {
   underlay_sig=""
   dns_full_age=0
   dns_recovery_age=0
+  dns_recovery_interval=60
   sup_stable_age=0
   sup_last_tick=$(date +%s 2>/dev/null || echo 0)
   case "$sup_last_tick" in ''|*[!0-9]*) sup_last_tick=0 ;; esac
@@ -5692,6 +5760,7 @@ auto_tunnel_watch() {
     # refresh and should not wake every minute.
     sup_shared=0
     [ "$sup_running" != 1 ] || ! any_shared_running || sup_shared=1
+    sup_dns_only=0
     if [ "$sup_autotunnel" = 1 ] || [ "$sup_shared" = 1 ]; then
       sup_interval=10
     elif [ "$sup_running" = 1 ] && [ "$sup_stable_age" -lt 30 ]; then
@@ -5699,9 +5768,11 @@ auto_tunnel_watch() {
     elif [ "$sup_running" = 1 ]; then
       sup_interval=30
     elif [ "${sup_dns:-0}" = 1 ]; then
-      # A killed start can leave only .dns-pending/private DNS state. Retry
-      # recovery once a minute even when no tunnel is currently up.
+      # A killed start can leave only .dns-pending/private DNS state. The
+      # first recovery runs a minute later even when no tunnel is up; the
+      # wait is then taken from the recovery backoff below.
       sup_interval=60
+      sup_dns_only=1
     else
       # With no live tunnel or Auto-Tunnel policy there is no route work.
       # A notification-only instance only refreshes the displayed network
@@ -5710,12 +5781,27 @@ auto_tunnel_watch() {
     fi
     if [ "${sup_dns:-0}" = 1 ]; then
       dns_recovery_age=$((dns_recovery_age + sup_elapsed))
-      if [ "$dns_recovery_age" -ge 60 ]; then
+      if [ "$dns_recovery_age" -ge "$dns_recovery_interval" ]; then
         tunnel_operation recover-dns >/dev/null 2>&1 || true
         dns_recovery_age=0
+        # State that still cannot be restored is retried less and less
+        # often, up to every 30 minutes, not every minute until the reboot.
+        if interrupted_operation || dns_policy_wanted; then
+          dns_recovery_interval=$((dns_recovery_interval * 2))
+          [ "$dns_recovery_interval" -le 1800 ] || dns_recovery_interval=1800
+        else
+          dns_recovery_interval=60
+        fi
+      fi
+      if [ "$sup_dns_only" = 1 ]; then
+        # Elapsed time is counted up to 300 s per tick, so wake at least
+        # that often; this also keeps the notification label current.
+        sup_interval=$((dns_recovery_interval - dns_recovery_age))
+        [ "$sup_interval" -le 300 ] || sup_interval=300
       fi
     else
       dns_recovery_age=0
+      dns_recovery_interval=60
     fi
     if [ "$notif_retry_wait" -gt 0 ]; then
       if [ "$notif_retry_wait" -le "$sup_elapsed" ]; then

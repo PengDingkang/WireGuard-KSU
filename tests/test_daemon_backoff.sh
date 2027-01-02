@@ -84,6 +84,30 @@ EOF
 TEST_LIB="$test_tmp/lib" TEST_LOG="$test_tmp/recover.log" busybox=busybox "$test_shell" "$test_tmp/recover"
 [ "$(cat "$test_tmp/recover.log")" = '60:recover-dns' ] || exit 1
 
+echo 'DNS state that cannot be restored is retried less and less often'
+cat > "$test_tmp/recover-backoff" <<'EOF'
+. "$TEST_LIB"
+daemon_claim_pidfile() { :; }
+daemon_with_pidfile_lock() { :; }
+daemon_keep_pidfile() { :; }
+daemon_release_pidfile() { :; }
+get_underlay_signature() { echo wifi; }
+get_underlay_fingerprint() { echo stable; }
+fake_now=0
+date() { echo "$fake_now"; }
+: > "$wg_data/.dns-pending"
+tunnel_operation() { printf '%s ' "$fake_now" >> "$TEST_LOG"; }
+supervisor_wait() {
+  [ "$fake_now" -lt 2000 ] || exit 0
+  fake_now=$((fake_now + $1))
+}
+auto_tunnel_watch
+EOF
+TEST_LIB="$test_tmp/lib" TEST_LOG="$test_tmp/recover-backoff.log" busybox=busybox "$test_shell" "$test_tmp/recover-backoff"
+actual=$(cat "$test_tmp/recover-backoff.log")
+[ "$actual" = '60 180 420 900 1860 ' ] || { echo "FAIL: recovery backoff: $actual" >&2; exit 1; }
+rm -f "$test_tmp/data/.dns-pending"
+
 echo 'supervisor CE retry backs off to 60s and delivers after unlock'
 cat > "$test_tmp/ce" <<'EOF'
 . "$TEST_LIB"

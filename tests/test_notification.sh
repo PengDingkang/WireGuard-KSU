@@ -775,11 +775,9 @@ expect_update() {
   echo "FAIL: supervisor tick $sup_tick expected $*; got: $(cat "$WGKSU_TEST_STATE/am.log")" >&2
   exit 1
 }
-sleep() {
-  case "$1" in
-    10|30|60|300) ;;
-    *) command sleep "$@"; return ;;
-  esac
+# Each supervisor wait is one tick, whatever its length: a pending DNS retry
+# sets it to the time left. Other sleeps stay real.
+supervisor_tick() {
   sup_tick=$((sup_tick + 1))
   printf '%s\n' "$1" >> "$WGKSU_TEST_STATE/sleeps.log"
   sup_fake_now=$((sup_fake_now + $1))
@@ -834,8 +832,8 @@ sleep() {
   previous_sleep=$1
 }
 EOF
-awk '$0 == "case \"$1\" in" { print "supervisor_wait() { sleep \"$1\"; }" } { print }' "$test_wgksu" >> "$supervisor_runner"
-# Keep this virtual-time test's stateful fake sleep in the supervisor shell.
+awk '$0 == "case \"$1\" in" { print "supervisor_wait() { supervisor_tick \"$1\"; }" } { print }' "$test_wgksu" >> "$supervisor_runner"
+# Keep this virtual-time test's stateful fake wait in the supervisor shell.
 # Signal-interrupted sleep behavior is covered by test_reviewer_regressions.sh.
 : > "$test_state/sleeps.log"
 : > "$test_state/am.log"

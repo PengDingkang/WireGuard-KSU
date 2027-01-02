@@ -803,4 +803,101 @@ run_wgksu recover-dns >/dev/null
 if [ ! -f "$test_state/ifaces/tun0.exists" ] || [ ! -f "$test_state/ifaces/tun0.up" ]; then fail "removed unrelated interface"; fi
 [ ! -e "$test_data/.starting.tun0" ] || fail "kept a stale non-WireGuard marker"
 
+# The remaining steps start from a clean resolver for netId 100.
+rm -f "$test_state/routes4.main" "$test_state/ifaces/tun0."*
+sed -i 's/^DNS = .*/DNS = 10.10.10.1/' "$test_data/wg0.conf"
+reset_resolver() {
+  rm -f "$test_state/resolver-applied.100.json" "$test_data/underlay_dns.injected"
+  cat > "$test_state/dumpsys.connectivity" <<EOF
+Active default network: 100
+NetworkAgentInfo{network{100} lp{InterfaceName: wlan0$1 MTU: 1500} nc{[ Transports: WIFI Capabilities: INTERNET&NOT_VPN ]}}
+EOF
+  printf 'NetId: 100\n  DNS servers:\n' > "$test_state/dumpsys.dnsresolver"
+  for reset_server in $2; do printf '    %s <no data>\n' "$reset_server" >> "$test_state/dumpsys.dnsresolver"; done
+  printf '  Interface names: [wlan0]\n' >> "$test_state/dumpsys.dnsresolver"
+}
+# Android reconfigures netId 100 after our write. The dump must be newer
+# than the mock's record of that write.
+android_sets_resolver() {
+  sleep 1
+  printf 'NetId: 100\n  DNS servers:\n    %s <no data>\n  Interface names: [wlan0]\n' "$1" > "$test_state/dumpsys.dnsresolver"
+}
+lp_dns=' DnsAddresses: [ /192.168.1.1 ] Domains: null'
+
+echo "38. An acknowledged restore that keeps no server is retried"
+reset_resolver "$lp_dns" '192.168.1.1 114.114.114.114'
+run_wgksu start wg0 >/dev/null
+if WGKSU_TEST_RESOLVER_KEEPS=0 run_wgksu stop wg0 >/dev/null 2>&1; then fail "accepted a restore that kept no server"; fi
+[ -z "$(resolver_servers)" ] || fail "the mock kept servers: $(resolver_servers)"
+run_wgksu recover-dns >/dev/null || fail "recover-dns failed"
+[ "$(resolver_servers)" = 192.168.1.1,114.114.114.114 ] || fail "left the network without DNS: $(resolver_servers)"
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "kept the journal after a verified restore"
+
+echo "39. A start whose resolver keeps no server is rolled back to the original DNS"
+reset_resolver "$lp_dns" 192.168.1.1
+if WGKSU_TEST_RESOLVER_KEEPS=0 run_wgksu start wg0 >/dev/null 2>&1; then fail "accepted an empty resolver"; fi
+run_wgksu recover-dns >/dev/null || fail "recover-dns failed"
+[ "$(resolver_servers)" = 192.168.1.1 ] || fail "left the network without DNS: $(resolver_servers)"
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "kept the journal after a verified restore"
+[ ! -e "$test_state/ifaces/wg0.exists" ] || fail "kept the interface of a failed start"
+
+echo "40. A newer configuration that is a subset of the tunnel DNS is not overwritten"
+sed -i 's/^DNS = .*/DNS = 10.10.10.1, 10.10.10.2/' "$test_data/wg0.conf"
+reset_resolver '' 192.168.1.1
+run_wgksu start wg0 >/dev/null
+android_sets_resolver 10.10.10.2
+: > "$test_state/service.log"
+run_wgksu stop wg0 >/dev/null || fail "stop failed"
+if grep -q 'dnsresolver 3 ' "$test_state/service.log"; then fail "overwrote a newer configuration"; fi
+sed -i 's/^DNS = .*/DNS = 10.10.10.1/' "$test_data/wg0.conf"
+
+echo "41. A network that went away during a strict session does not keep DNS recovery alive"
+reset_resolver "$lp_dns" 192.168.1.1
+run_wgksu start wg0 >/dev/null
+# The phone leaves this Wi-Fi network; mobile data (netId 101) takes over.
+cat > "$test_state/dumpsys.connectivity" <<'EOF'
+Active default network: 101
+NetworkAgentInfo{network{101} lp{InterfaceName: rmnet0 DnsAddresses: [ /10.0.0.53 ] Domains: null MTU: 1500} nc{[ Transports: CELLULAR Capabilities: INTERNET&NOT_VPN ]}}
+EOF
+sleep 1
+printf 'NetId: 101\n  DNS servers:\n    10.0.0.53 <no data>\n  Interface names: [rmnet0]\n' > "$test_state/dumpsys.dnsresolver"
+run_wgksu stop wg0 >/dev/null || fail "stop failed after the network went away"
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "kept the row of a network that is gone"
+if [ -e "$test_data/.dns-pending" ] || [ -e "$test_data/run/dns-active" ]; then fail "left strict DNS state behind"; fi
+
+echo "42. A network that got a new DNS configuration from Android is left alone and forgotten"
+reset_resolver "$lp_dns" 192.168.1.1
+run_wgksu start wg0 >/dev/null
+sed -i 's|/192.168.1.1|/192.168.33.3|' "$test_state/dumpsys.connectivity"
+android_sets_resolver 192.168.33.3
+: > "$test_state/service.log"
+run_wgksu stop wg0 >/dev/null || fail "stop failed"
+if grep -q 'dnsresolver 3 ' "$test_state/service.log"; then fail "overwrote Android's new configuration"; fi
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "kept a row with nothing left to restore"
+
+echo "43. A restore target of more than four servers is verified against the four netd keeps"
+reset_resolver "$lp_dns" 192.168.1.1
+run_wgksu start wg0 >/dev/null
+sed -i 's|DnsAddresses: \[ /192.168.1.1 \]|DnsAddresses: [ /192.168.1.1,/192.168.1.2,/192.168.1.3,/2001:db8::1,/2001:db8::2 ]|' "$test_state/dumpsys.connectivity"
+WGKSU_TEST_RESOLVER_KEEPS=4 run_wgksu stop wg0 >/dev/null || fail "a restore of five servers never verified"
+[ "$(resolver_servers)" = 192.168.1.1,192.168.1.2,192.168.1.3,2001:db8::1 ] || fail "unexpected restore: $(resolver_servers)"
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "kept the journal after a verified restore"
+
+echo "44. A row that is only waiting does not flush the resolver caches"
+reset_resolver "$lp_dns" 192.168.1.1
+run_wgksu start wg0 >/dev/null
+# While handing off, the dump lists netId 100 with another interface.
+sed -i 's/InterfaceName: wlan0/InterfaceName: wlan1/' "$test_state/dumpsys.connectivity"
+run_wgksu stop wg0 >/dev/null
+[ -s "$test_data/underlay_dns.injected" ] || fail "dropped a row during a handoff"
+: > "$test_state/service.log"; : > "$test_state/ndc.log"
+run_wgksu recover-dns >/dev/null || fail "recover-dns failed"
+if grep -q 'dnsresolver 11 ' "$test_state/service.log" || grep -q flush "$test_state/ndc.log"; then
+  fail "flushed the caches although nothing changed"
+fi
+sed -i 's/InterfaceName: wlan1/InterfaceName: wlan0/' "$test_state/dumpsys.connectivity"
+run_wgksu recover-dns >/dev/null || fail "recover-dns failed"
+[ "$(resolver_servers)" = 192.168.1.1 ] || fail "did not restore after the handoff: $(resolver_servers)"
+[ ! -e "$test_data/underlay_dns.injected" ] || fail "kept the journal after a verified restore"
+
 echo "all global tunnel DNS redirect tests passed"

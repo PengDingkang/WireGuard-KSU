@@ -8,6 +8,7 @@ test_shell=${WGKSU_TEST_SHELL:-sh}
 test_tmp=$(mktemp -d)
 test_data="$test_tmp/data"
 test_module="$test_tmp/modules/WireGuard-KSU"
+test_update="$test_tmp/modules_update/WireGuard-KSU"
 test_bin="$test_tmp/bin"
 test_wgksu="$test_tmp/wgksu"
 description_file="$test_tmp/description"
@@ -26,6 +27,7 @@ mkdir -p "$test_data" "$test_module" "$test_bin"
 cp -R "$repo_dir/translations" "$test_module/"
 sed -e "s|^wg_data=.*|wg_data=\"$test_data\"|" \
     -e "s|^wg_module=.*|wg_module=\"$test_module\"|" \
+    -e "s|^wg_module_update=.*|wg_module_update=\"$test_update\"|" \
     "$repo_dir/wgksu" > "$test_wgksu"
 
 cat > "$test_bin/settings" <<'EOF'
@@ -180,5 +182,28 @@ case "$msg" in
   *"ERROR: config not found: $test_data/missing.conf"*) ;;
   *) fail "no English fallback while upgrading a module without zh: $msg" ;;
 esac
+mv "$test_tmp/zh" "$test_module/translations/zh"
+
+# Until the reboot the new CLI runs with the previous module still active.
+# Its strings must come from the staged update, not print empty lines.
+toggle_usage() {
+  sed -n 's/^msg_usage_iface_toggle="\(.*\)"$/\1/p' "$1"
+}
+mkdir -p "$test_update"
+cp -R "$repo_dir/translations" "$test_update/"
+for strings in "$test_module"/translations/*/strings.sh; do
+  sed '/^msg_usage_iface_toggle=/d' "$strings" > "$strings.old" && mv "$strings.old" "$strings"
+done
+msg=$(WGKSU_TEST_SETTINGS_LOCALE=zh-CN run_wgksu strict-dns bogus wg0 2>&1 || :)
+[ "$msg" = "$(toggle_usage "$repo_dir/translations/zh/strings.sh")" ] ||
+  fail "staged translations were not used before the reboot: [$msg]"
+
+# Without a staged update, a key missing from one translation falls back to
+# English instead of printing nothing.
+rm -rf "$test_tmp/modules_update"
+cp "$repo_dir/translations/en/strings.sh" "$test_module/translations/en/strings.sh"
+msg=$(WGKSU_TEST_SETTINGS_LOCALE=zh-CN run_wgksu strict-dns bogus wg0 2>&1 || :)
+[ "$msg" = "$(toggle_usage "$repo_dir/translations/en/strings.sh")" ] ||
+  fail "a missing zh key did not fall back to English: [$msg]"
 
 echo "localized module description tests passed"
