@@ -265,12 +265,32 @@ PY
         ;;
       add)
         case "$*" in *' pref 1') ;; *) exit 1 ;; esac
-        printf '1:\t%s\n' "${*% pref 1}" | sed 's|/128 iif| iif|' >> "$rule_file"
+        # As the kernel lists it: a /128 destination prints without its length.
+        printf '1:\t%s\n' "$*" | sed 's| pref 1$||; s|/128 iif| iif|' >> "$rule_file"
         ;;
       del)
-        row=$(printf '1:\t%s' "${*% pref 1}" | sed 's|/128 iif| iif|')
-        grep -Fxq "$row" "$rule_file" || exit 1
-        grep -Fvx "$row" "$rule_file" > "$rule_file.tmp" || true
+        case "$*" in *' pref 1') ;; *) exit 1 ;; esac
+        # Like the kernel, compare only the selectors that the delete names,
+        # and remove the first rule that has them all.
+        awk -v want="$*" '
+          function parse(text, sel,   n, t, i) {
+            n = split(text, t, /[[:space:]]+/)
+            for (i = 1; i < n; i++)
+              if (t[i] ~ /^(to|fwmark|iif|uidrange|lookup)$/) sel[t[i]] = t[i + 1]
+          }
+          BEGIN { parse(want, w); if ("to" in w) sub(/\/128$/, "", w["to"]) }
+          !done {
+            split("", r); parse($0, r); hit = 1
+            for (k in w) {
+              if (k != "fwmark") { if (w[k] != r[k]) hit = 0; continue }
+              split(w[k], wm, "/"); split(r[k], rm, "/")
+              if ((wm[1] !~ /^(0|0x0)$/ && wm[1] != rm[1]) || wm[2] != rm[2]) hit = 0
+            }
+            if (hit) { done = 1; next }
+          }
+          { print }
+          END { exit !done }
+        ' "$rule_file" > "$rule_file.tmp" || { rm -f "$rule_file.tmp"; exit 2; }
         mv "$rule_file.tmp" "$rule_file"
         ;;
     esac
@@ -361,6 +381,25 @@ grep -q '^::/0 dev wg0 metric 50' "$test_state/routes6.main" || fail "missing IP
 [ "$(policy_rules 6)" -eq 1 ] || fail "expected exactly 1 IPv6 pref 1 rule"
 grep -Fxq 'DNS_SERVERS=1.1.1.1,2606:4700:4700::1111' "$test_data/run/dns-active" || fail "missing dual-stack tunnel DNS"
 grep -q '^1:.from all to 2606:4700:4700::1111 iif lo lookup main$' "$test_state/rules6" || fail "Android's marked resolver sockets skip the tunnel DNS"
+
+echo "1-old. An old rule behind other pref 1 rules is left alone"
+# The legacy delete names no iif, so the kernel removes the first pref 1
+# rule with that table: here ours, then a rule of another module.
+cp "$test_state/rules4" "$test_tmp/rules4.before"
+cp "$test_state/rules6" "$test_tmp/rules6.before"
+printf '1:\tfrom all uidrange 100-199 lookup main\n1:\tfrom all lookup main\n' >> "$test_state/rules4"
+printf '1:\tfrom all fwmark 0x0/0x20000 lookup main\n' >> "$test_state/rules6"
+cp "$test_state/rules4" "$test_tmp/rules4.seeded"
+cp "$test_state/rules6" "$test_tmp/rules6.seeded"
+for _ in 1 2; do
+  run_wgksu repair-routes wg0 >/dev/null || fail "repair failed next to an old rule"
+  cmp -s "$test_state/rules4" "$test_tmp/rules4.seeded" || fail "deleted another IPv4 pref 1 rule"
+  cmp -s "$test_state/rules6" "$test_tmp/rules6.seeded" || fail "deleted another IPv6 pref 1 rule"
+done
+[ "$(grep -c 'left the old rule without iif at pref 1' "$test_data/error.log")" -eq 2 ] ||
+  fail "kept old rules were not logged once per family"
+cp "$test_tmp/rules4.before" "$test_state/rules4"
+cp "$test_tmp/rules6.before" "$test_state/rules6"
 
 echo "1a. Both soft-reboot paths recover a live link after netd flushes routes and policy"
 # The second flush models netd resetting the same tables after boot startup.
@@ -543,6 +582,79 @@ run_wgksu stop wg1 >/dev/null
 grep -Fxq '198.51.100.10 via 192.168.1.254 dev wlan0' "$test_state/routes4.main" || fail "removed a foreign route"
 sed -i '/^198\.51\.100\.10 /d' "$test_state/routes4.main"
 
+# The kernel removes the link and its routes. Files and other pins stay.
+vanish_link() {
+  WGKSU_TEST_STATE="$test_state" WGKSU_TEST_IP_LOG="$ip_log" "$test_bin/ip" link del "$1"
+}
+echo "A start takes over its own pin, left by an earlier release when the link vanished"
+make_old_pin 'via 192.168.1.254 dev wlan0'
+vanish_link wg1
+run_wgksu start wg1 >/dev/null || fail "its own old pin blocked the start"
+grep -Eq '^198\.51\.100\.10/32 via 192\.168\.1\.1 dev wlan0 proto 242' "$test_state/routes4.main" ||
+  fail "start did not take over its own old pin"
+run_wgksu stop wg1 >/dev/null
+if grep -q '^198\.51\.100\.10' "$test_state/routes4.main"; then fail "stop left the pin taken over at start"; fi
+
+echo "A journal from an earlier boot never claims a foreign route, even on a retry"
+run_wgksu start wg1 >/dev/null
+# A reboot keeps the journal and the Address record, but no link or pin.
+vanish_link wg1
+sed -i '/^198\.51\.100\.10/d' "$test_state/routes4.main"
+foreign='198.51.100.10 via 192.168.1.254 dev wlan0'
+printf '%s\n' "$foreign" >> "$test_state/routes4.main"
+for attempt in 1 2; do
+  if run_wgksu start wg1 >/dev/null 2>&1; then fail "start $attempt took over a foreign endpoint route"; fi
+  grep -Fxq "$foreign" "$test_state/routes4.main" || fail "start $attempt changed a foreign endpoint route"
+done
+sed -i '/^198\.51\.100\.10 /d' "$test_state/routes4.main"
+run_wgksu stop wg1 >/dev/null
+
+echo "Stopping a tunnel from before an upgrade whose link vanished removes its pin"
+make_old_pin 'via 192.168.1.254 dev wlan0'
+vanish_link wg1
+run_wgksu stop wg1 >/dev/null
+if grep -q '^198\.51\.100\.10' "$test_state/routes4.main"; then fail "orphaned the old pin of a vanished link"; fi
+
+echo "A tunnel that shares the endpoint of one from before an upgrade takes over its pin"
+cat > "$test_data/wg4.conf" <<'EOF'
+[Interface]
+PrivateKey = priv4
+Address = 10.40.0.2/32
+
+[Peer]
+PublicKey = pub4
+Endpoint = 198.51.100.10:51820
+AllowedIPs = 10.40.0.0/24
+EOF
+make_old_pin 'via 192.168.1.1 dev wlan0'
+run_wgksu start wg4 >/dev/null || fail "could not start next to an old pin"
+grep -Eq '^198\.51\.100\.10/32 via 192\.168\.1\.1 dev wlan0 proto 242' "$test_state/routes4.main" ||
+  fail "did not take over the shared old pin"
+grep -Fxq '4 198.51.100.10' "$test_data/endpoint-routes.wg4" || fail "did not record the shared old pin"
+run_wgksu stop wg1 >/dev/null
+grep -q '^198\.51\.100\.10/32 ' "$test_state/routes4.main" || fail "stopping the old tunnel removed a shared pin"
+run_wgksu stop wg4 >/dev/null
+if grep -q '^198\.51\.100\.10' "$test_state/routes4.main"; then fail "the last stop left the shared pin"; fi
+rm "$test_data/wg4.conf"
+
+echo "A tunnel named like a temporary file of another keeps its own journal"
+cat > "$test_data/wg0.tmp.conf" <<'EOF'
+[Interface]
+PrivateKey = privtmp
+Address = 10.50.0.2/32
+
+[Peer]
+PublicKey = pubtmp
+Endpoint = 198.51.100.50:51820
+AllowedIPs = 10.50.0.0/24
+EOF
+run_wgksu start wg0.tmp >/dev/null || fail "could not start wg0.tmp"
+run_wgksu repair-routes wg0 >/dev/null || fail "repair of wg0 failed next to wg0.tmp"
+grep -Fxq '4 198.51.100.50' "$test_data/endpoint-routes.wg0.tmp" || fail "a repair of wg0 replaced the journal of wg0.tmp"
+run_wgksu stop wg0.tmp >/dev/null
+if grep -q '^198\.51\.100\.50' "$test_state/routes4.main"; then fail "stopping wg0.tmp left its pin"; fi
+rm "$test_data/wg0.tmp.conf"
+
 echo "2b. An AllowedIPs route never replaces a same-prefix route owned by another interface"
 cat > "$test_data/wg2.conf" <<'EOF'
 [Interface]
@@ -619,6 +731,9 @@ for next_action in stop refresh; do
 done
 
 echo "4. Stopping final interface cleans up both IPv4 and IPv6 policy rules and endpoint routes"
+# Ours goes first: then an old rule behind it is the first match and goes too.
+printf '1:\tfrom all lookup main\n' >> "$test_state/rules4"
+printf '1:\tfrom all fwmark 0x0/0x20000 lookup main\n' >> "$test_state/rules6"
 run_wgksu stop wg0 >/dev/null
 if grep -Fq '198.51.100.31/32' "$test_state/routes4.main"; then fail "partial endpoint leaked after stop"; fi
 [ "$(wc -l < "$test_state/rules4")" -eq 0 ] || fail "IPv4 policy rule was not removed after stopping all interfaces"

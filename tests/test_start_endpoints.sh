@@ -134,4 +134,25 @@ EOF
 for scenario in dns_fail system native missing route_fail shared_route_fail shared_link_fail passive; do
   test_case "$scenario"
 done
+
+echo "A name that a link of another kind already has is reported as such"
+# shellcheck disable=SC2034,SC2329 # Used by the sourced wg_up_locked.
+(
+  wg_data="$work/name_in_use"
+  wg_module="$repo_dir"
+  log_file="$wg_data/error.log"
+  mkdir "$wg_data"
+  printf '[Interface]\nPrivateKey = dummy\n[Peer]\nPublicKey = peer\n' > "$wg_data/tun0.conf"
+  ip() {
+    [ "$*" = "link show tun0" ] || fail "unexpected ip: $*"
+  }
+  mock_wg() { [ "$*" = "show interfaces" ] && echo wg0; }
+  settings() { echo en-US; }
+  WG=mock_wg
+  # Sourcing the library loaded strings without a module directory.
+  status_locale_loaded=0
+  if wg_up_locked "$wg_data/tun0.conf" tun0 >/dev/null 2>"$wg_data/err"; then fail "started over a link of another kind"; fi
+  expected="$(sed -n 's/^msg_error_name_in_use="\(.*\)"$/\1/p' "$repo_dir/translations/en/strings.sh")tun0"
+  grep -Fxq "$expected" "$wg_data/err" || fail "wrong reason for a name in use: $(cat "$wg_data/err")"
+)
 echo 'all startup endpoint tests passed'

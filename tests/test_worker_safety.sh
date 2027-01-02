@@ -29,9 +29,15 @@ check_groups() {
   done
 }
 notif_inotifyd_available() { return 0; }
-daemon_claim_pidfile() { check_groups; return 1; }
+# A daemon outlives its caller's TMPDIR: ksud removes /dev/tmp after an install.
+daemon_claim_pidfile() {
+  check_groups
+  [ "$TMPDIR" = "$wg_data/run" ] || fail "worker kept the caller's TMPDIR ($TMPDIR)"
+  return 1
+}
 for worker in auto_tunnel_watch notif_watch; do
   clear_groups
+  TMPDIR="$tmp/installer-tmp"
   "$worker"
   check_groups
 done
@@ -49,16 +55,33 @@ for backend in system busybox; do
   delays=0
   busybox=blocked_flock
   max_delays=15
-  if locked_tunnel_operation "$backend" repair wg0 2>/dev/null; then fail "timed-out lifecycle operation succeeded"; fi
+  if locked_tunnel_operation "$backend" repair wg0 2>"$tmp/busy"; then fail "timed-out lifecycle operation succeeded"; fi
+  grep -q 'another tunnel operation' "$tmp/busy" || fail "repair failed for another reason: $(cat "$tmp/busy")"
   [ "$delays" -gt 0 ] || fail "no retries on a busy lifecycle lock"
   # A request from the user waits longer, and says why it gave up.
   clear_groups
   delays=0 max_delays=40
   if locked_tunnel_operation "$backend" stop wg0 manual 2>"$tmp/busy"; then fail "timed-out stop succeeded"; fi
   [ "$delays" -ge 30 ] || fail "stop gave up after $delays s"
-  grep -q 'another tunnel operation' "$tmp/busy" || fail "timed-out stop gave no reason"
+  grep -q 'another tunnel operation' "$tmp/busy" || fail "timed-out stop gave no reason: $(cat "$tmp/busy")"
 done
 [ "$(grep -c 'timed out' "$tmp/timeouts")" -eq 4 ] || fail "timeout not logged"
+
+echo "A command from the WebUI detaches as soon as it starts, a query does not"
+sed -e "s|/sys/fs/cgroup|$tmp/unified|g" -e "s|/acct|$tmp/acct|g" \
+    -e "s|/dev/cg2_bpf|$tmp/bpf|g" -e "s|/dev/memcg/apps|$tmp/apps|g" \
+    -e "s|^wg_data=.*|wg_data=\"$tmp/data\"|" "$repo_dir/wgksu" > "$tmp/wgksu"
+for command in 'notification status' 'mount status'; do
+  clear_groups
+  # shellcheck disable=SC2086 # Split the command into its arguments.
+  sh -c 'echo "$$" > "$1"; shift; exec sh "$@"' sh "$tmp/launcher.pid" "$tmp/wgksu" $command \
+    >/dev/null 2>"$tmp/launcher.err" || fail "wgksu $command failed: $(cat "$tmp/launcher.err")"
+  expected=""
+  [ "$command" = 'mount status' ] || expected=$(cat "$tmp/launcher.pid")
+  for group in unified acct apps bpf; do
+    [ "$(cat "$tmp/$group/cgroup.procs")" = "$expected" ] || fail "wgksu $command: wrong process in $group"
+  done
+done
 
 echo "An UP non-WireGuard link cannot trigger repair or policy"
 for dev in wlan0 all interfaces wg1; do : > "$wg_data/$dev.conf"; done

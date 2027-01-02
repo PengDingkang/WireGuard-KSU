@@ -89,19 +89,83 @@ echo "non-strict fallback uses only a temporary root policy, never main or xtabl
   underlay_dns_servers() { echo 192.168.1.1; }
   get_android_rule_table() { echo wlan0; }
   endpoint_lookup() { printf 'Name: example.invalid\nAddress: 198.51.100.33\n'; }
-  ip() { echo "$*" >> "$work/fallback"; }
+  ip() {
+    echo "$*" >> "$work/fallback"
+    # A worker killed right after this command must have journaled the rule.
+    case "$*" in
+      *'rule add'*) grep -qx 'uidlo4|192.168.1.1/32|wlan0' "$wg_data"/.endpoint-dns-route.* || echo unjournaled >> "$work/fallback" ;;
+    esac
+  }
   iptables() { echo iptables >> "$work/fallback"; return 1; }
   ip6tables() { echo ip6tables >> "$work/fallback"; return 1; }
   [ "$(resolve_endpoint_host example.invalid)" = 198.51.100.33 ] || fail "no physical fallback"
   cleanup_endpoint_dns_bypass
   cat > "$work/wanted" <<'RULES'
--4 rule add pref 0 uidrange 0-0 to 192.168.1.1/32 lookup wlan0
--4 rule del pref 0 uidrange 0-0 to 192.168.1.1/32 lookup wlan0
+-4 rule add pref 0 uidrange 0-0 iif lo to 192.168.1.1/32 lookup wlan0
+-4 rule del pref 0 uidrange 0-0 iif lo to 192.168.1.1/32 lookup wlan0
+-4 rule show
 RULES
-  cmp -s "$work/fallback" "$work/wanted" || fail "fallback traffic not limited to root: $(cat "$work/fallback")"
+  cmp -s "$work/fallback" "$work/wanted" || fail "fallback traffic not limited to local root sockets: $(cat "$work/fallback")"
+  # Journals of earlier builds name the rule without iif lo.
   printf 'root|%s\nuid4|192.168.1.1/32|wlan0\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$wg_data/.endpoint-dns-route.stale"
   cleanup_endpoint_dns_bypass
   [ "$(grep -c 'rule del' "$work/fallback")" -eq 2 ] || fail "stale rule not cleaned"
+  grep -qx -- '-4 rule del pref 0 uidrange 0-0 to 192.168.1.1/32 lookup wlan0' "$work/fallback" || fail "legacy selector not used for an old journal"
+  [ ! -e "$wg_data/.endpoint-dns-route.stale" ] || fail "kept a cleaned journal"
+)
+
+echo "a resolver exception that could not be deleted keeps its journal for a retry"
+# shellcheck disable=SC2317,SC2329 # Mocks used by the sourced functions.
+(
+  printf '0:\tfrom all to 192.168.1.1 iif lo uidrange 0-0 lookup wlan0\n' > "$work/rules4"
+  ip() {
+    case "$*" in
+      '-4 rule show') cat "$work/rules4" ;;
+      '-4 rule del pref 0 uidrange 0-0 iif lo to 192.168.1.1/32 lookup wlan0')
+        [ -f "$work/del-ok" ] || return 2
+        : > "$work/rules4" ;;
+      *) fail "unexpected ip $*" ;;
+    esac
+  }
+  printf 'root|%s\nuidlo4|192.168.1.1/32|wlan0\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$wg_data/.endpoint-dns-route.left"
+  if cleanup_endpoint_dns_bypass; then fail "reported a failed delete as clean"; fi
+  [ -f "$wg_data/.endpoint-dns-route.left" ] || fail "dropped the journal of a rule that is still installed"
+  interrupted_operation || fail "a leftover exception does not keep recovery running"
+  : > "$work/del-ok"
+  cleanup_endpoint_dns_bypass || fail "the retry failed"
+  [ ! -e "$wg_data/.endpoint-dns-route.left" ] || fail "kept the journal after the rule was removed"
+)
+
+echo "a strict bypass left behind by an xtables lock timeout is retried"
+# shellcheck disable=SC2317,SC2329 # Mocks used by the sourced functions.
+(
+  ip() { :; }
+  : > "$work/xt-dirty.nat"
+  : > "$work/xt-dirty.filter"
+  xt_mock() {
+    [ -f "$work/xt-ok" ] || { echo 'Another app is currently holding the xtables lock.' >&2; return 4; }
+    case "$5" in
+      -S) [ ! -f "$work/xt-dirty.$4" ] || echo '-A OUTPUT -j WGKSU_ENDPOINT_DNS' ;;
+      -D) return 1 ;;
+      -X) rm -f "$work/xt-dirty.$4" ;;
+    esac
+  }
+  iptables() { xt_mock "$@"; }
+  # This kernel has no IPv6 nat table.
+  ip6tables() {
+    if [ "$4" = nat ]; then
+      echo "ip6tables v1.8.7 (legacy): can't initialize ip6tables table \`nat': Table does not exist" >&2
+      return 3
+    fi
+    [ "$5" != -D ] || return 1
+  }
+  printf 'strict|%s\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$wg_data/.endpoint-dns-route.strict"
+  if cleanup_endpoint_dns_bypass; then fail "reported a bypass as removed during a lock timeout"; fi
+  [ -f "$wg_data/.endpoint-dns-route.strict" ] || fail "dropped the journal of a bypass that is still installed"
+  : > "$work/xt-ok"
+  cleanup_endpoint_dns_bypass || fail "the retry failed"
+  [ ! -e "$wg_data/.endpoint-dns-route.strict" ] || fail "kept the journal after the bypass was removed"
+  if [ -e "$work/xt-dirty.nat" ] || [ -e "$work/xt-dirty.filter" ]; then fail "did not remove the bypass chains"; fi
 )
 
 echo "active strict DNS resolves domain endpoints through the physical resolver bypass"

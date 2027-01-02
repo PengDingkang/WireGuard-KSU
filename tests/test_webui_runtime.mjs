@@ -1921,6 +1921,33 @@ await step('ssid-html-is-escaped-and-saved-raw', async () => {
   );
 });
 
+await step('ssid-edge-spaces-show-on-chips-and-save-raw', async () => {
+  await ensureMasked();
+  await goTab('auto');
+  await evalJS(`document.getElementById('tempRevealBtn').click()`);
+  await sleep(100);
+  await evalJS(`(() => {
+    document.getElementById('ssidInput').value = '  Cafe ';
+    document.getElementById('addSsidBtn').click();
+  })()`);
+  await sleep(100);
+  const shown = await evalJS(`(() => {
+    const input = document.getElementById('ssidInput');
+    return {
+      chip: [...document.querySelectorAll('.ssid-chip span')].map((s) => s.textContent).find((t) => t.includes('Cafe')) || '',
+      attrs: ['autocapitalize', 'autocorrect', 'spellcheck'].map((a) => input.getAttribute(a)).join(',')
+    };
+  })()`);
+  await evalJS(`document.getElementById('saveAutoBtn').click()`);
+  const saved = await waitFor(
+    `(window.__MOCK_STATE__.files['/data/adb/wireguard/autotunnel.wg0.ssids'] || '').split('\\n').includes('  Cafe ')`,
+    7000
+  ).then(() => true, () => false);
+  await navigate();
+  return (shown.chip.endsWith(' \u2420\u2420Cafe\u2420') && shown.attrs === 'off,off,false' && saved) ||
+    JSON.stringify({ ...shown, saved });
+});
+
 
 await step('redaction-policy-log-table-matches-display-and-copy', async () => {
   await ensureMasked();

@@ -184,16 +184,19 @@ EOF
     stop_started=$(date +%s)
     if [ "$mode" = notification ]; then
       notif_stop_daemon
+      stop_elapsed=$(($(date +%s) - stop_started))
       WGKSU_COMPANION_APK=/installer/only notif_ensure_daemon
     else
       auto_tunnel_stop_daemon
+      stop_elapsed=$(($(date +%s) - stop_started))
       WGKSU_COMPANION_APK=/installer/only auto_tunnel_ensure_daemon
     fi
     replacement=$!
     stop_children="$stop_pid $replacement"
     duration=$(($(date +%s) - stop_started))
-    # Bound the actual retry count rather than scheduling latency on a busy CI host.
-    [ "${dsp_wait:-0}" -le 30 ] || fail "$mode exceeded bounded TERM/KILL wait"
+    # A 3 s TERM grace, then KILL. Leave room for a busy CI host, but not for
+    # a wait without a bound.
+    [ "$stop_elapsed" -le 20 ] || fail "$mode exceeded bounded TERM/KILL wait (${stop_elapsed}s)"
     [ "$mode" != ignore-term ] || [ "$duration" -ge 3 ] || fail "KILL skipped TERM grace period"
     tries=0
     while [ "$(cat "$pidfile" 2>/dev/null || true)" != "$replacement" ] ||

@@ -85,14 +85,47 @@ Wifi is connected to "Office"'
 [ "$(detect_wifi_ssid "")" = Office ] || fail "missed the connected client"
 
 echo "Saved networks lose their security type, also a combined or multiword one"
+wifi_config_stores="$work/missing/WifiConfigStore.xml"
+# Java pads to 32 UTF-16 units: "你好" (6 bytes) gets 30 spaces, "🏠🏠" (8 bytes) 28.
 cmd() {
   echo 'Network Id      SSID                         Security type'
   printf '%-12d %-32s %-4s\n' 0 Home wpa2 1 'Home 5G' 'wpa2-psk/wpa3-sae^' \
     2 'Guest open' open 3 Office 'wpa3 enterprise 192-bit' \
-    4 '  Hotel' 'passpoint r1/r2' 5 '01234567890123456789012345678901' dpp
+    4 '  Hotel' 'passpoint r1/r2' 5 '01234567890123456789012345678901' dpp \
+    6 '0123456789abcdef0123456789abcdef01234567' wpa2
+  printf '%-12d %s%30s %s\n' 7 '你好' '' wpa2
+  printf '%-12d %s%28s %s\n' 8 '🏠🏠' '' 'wpa2 wpa3'
 }
-[ "$(list_saved_wifi_ssids)" = "$(printf 'Home\nHome 5G\nGuest open\nOffice\n  Hotel\n01234567890123456789012345678901')" ] ||
+[ "$(list_saved_wifi_ssids)" = "$(printf 'Home\nHome 5G\nGuest open\nOffice\n  Hotel\n01234567890123456789012345678901\n你好\n🏠🏠\n0123456789abcdef0123456789abcdef01234567')" ] ||
   fail "saved networks: $(list_saved_wifi_ssids)"
+
+echo "WifiConfigStore.xml comes first: it keeps spaces at the end"
+mkdir -p "$work/store"
+cat > "$work/store/WifiConfigStore.xml" <<'XML'
+<WifiConfigStoreData>
+<NetworkList>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;Cafe &quot;WPA_PSK</string>
+<string name="SSID">&quot;Cafe &quot;</string>
+</WifiConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="SSID">&quot;A&amp;B &lt;5G&gt;&quot;</string>
+</WifiConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="SSID">c4e3bac3d6d0cec4</string>
+</WifiConfiguration>
+</Network>
+</NetworkList>
+</WifiConfigStoreData>
+XML
+wifi_config_stores="$work/missing/WifiConfigStore.xml $work/store/WifiConfigStore.xml"
+[ "$(list_saved_wifi_ssids)" = "$(printf 'Cafe \nA&B <5G>\nc4e3bac3d6d0cec4')" ] ||
+  fail "saved networks from the store: [$(list_saved_wifi_ssids)]"
 
 echo "Re-resolving reports a failure, but still handles the other tunnels"
 for tunnel in a b; do

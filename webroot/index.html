@@ -1661,6 +1661,11 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  // Spaces at either end are part of an SSID, but a chip would hide them.
+  function showSsid(s) {
+    return String(s ?? '').replace(/^ +| +$/g, (m) => '\u2420'.repeat(m.length));
+  }
+
   function stripAnsi(s) {
     return String(s || '').replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1B[@-_]/g, '');
   }
@@ -3897,7 +3902,7 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
         ? (state.savedWifi.length
             ? `<div class="chip-list">${state.savedWifi.slice(0, 20).map((s, idx) => {
                 const added = d.ssids.includes(s);
-                return `<button class="pick-chip ${added ? 'added' : ''}" type="button" data-pick-ssid="${idx}" ${added ? 'disabled' : ''}>${added ? '✓' : '+'} ${esc(autoRevealed ? s : MASK_TOKEN)}</button>`;
+                return `<button class="pick-chip ${added ? 'added' : ''}" type="button" data-pick-ssid="${idx}" ${added ? 'disabled' : ''}>${added ? '✓' : '+'} ${esc(autoRevealed ? showSsid(s) : MASK_TOKEN)}</button>`;
               }).join('')}</div>`
             : `<div class="cell-sub">${esc(t('wifiNoSaved'))}</div>`)
         : '';
@@ -3905,14 +3910,14 @@ html.privacy-backgrounded .log-scroll { visibility: hidden; }
       savedBlock = `
         <div class="cell stack">
           ${d.ssids.length
-            ? `<div class="chip-list">${d.ssids.map((s, idx) => `<span class="ssid-chip"><span>#${idx + 1} ${esc(autoRevealed ? s : MASK_TOKEN)}</span><button type="button" data-del-ssid="${idx}" aria-label="${esc(t('btnDelete'))} #${idx + 1}">×</button></span>`).join('')}</div>`
+            ? `<div class="chip-list">${d.ssids.map((s, idx) => `<span class="ssid-chip"><span>#${idx + 1} ${esc(autoRevealed ? showSsid(s) : MASK_TOKEN)}</span><button type="button" data-del-ssid="${idx}" aria-label="${esc(t('btnDelete'))} #${idx + 1}">×</button></span>`).join('')}</div>`
             : `<div class="cell-sub">${esc(t('wifiEmptyList'))}</div>`}
           <div class="input-row">
-            <input id="ssidInput" class="input" type="text" placeholder="${esc(t('wifiSsidPlaceholder'))}" aria-label="${esc(t('wifiSsidPlaceholder'))}" autocomplete="off" spellcheck="false">
+            <input id="ssidInput" class="input" type="text" placeholder="${esc(t('wifiSsidPlaceholder'))}" aria-label="${esc(t('wifiSsidPlaceholder'))}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
             <button id="addSsidBtn" class="btn btn-secondary btn-sm" type="button">${esc(t('btnAdd'))}</button>
           </div>
           <div class="chip-actions-row">
-            ${canQuickAddCur ? `<button class="pick-chip" type="button" data-pick-current="1">${esc(t('wifiAddCurrent', { ssid: autoRevealed ? curSsid : MASK_TOKEN }))}</button>` : ''}
+            ${canQuickAddCur ? `<button class="pick-chip" type="button" data-pick-current="1">${esc(t('wifiAddCurrent', { ssid: autoRevealed ? showSsid(curSsid) : MASK_TOKEN }))}</button>` : ''}
             <button id="loadSavedWifiBtn" class="pick-chip" type="button" ${state.savedWifiLoading ? 'disabled' : ''}>${esc(state.savedWifiLoading ? t('loading') : t('wifiLoadSaved'))}</button>
           </div>
           ${savedPicks}

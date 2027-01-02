@@ -54,7 +54,8 @@ EOF
 chmod 755 "$tmp/bin/"*
 
 reset() {
-  rm -rf "$data" "$tmp"/global.* "$tmp/booted" "$tmp/down" "$tmp/on-sleep" "$tmp/job-rc" "$tmp/signals" "$tmp/calls" "$tmp/sleeps"
+  rm -rf "$data" "$tmp"/global.* "$tmp/booted" "$tmp/down" "$tmp/on-sleep" "$tmp/job-rc" "$tmp/signals" "$tmp/calls" "$tmp/sleeps" \
+    "$tmp/links" "$tmp/stops-needed" "$tmp/cli-gone"
   mkdir -p "$data/run"
   printf '#!/bin/sh\necho "wgksu $*" >> "$WGKSU_TEST_ROOT/calls"\n' > "$data/wgksu"
   echo 1 > "$tmp/global.tether_offload_disabled"
@@ -149,4 +150,58 @@ wgksu stop
 wgksu recover-dns
 wgksu recover-tether' ] || fail "did not stop the running module"
 expect_restored
+
+# wg0 stays up until the stop number $1. The others time out on the lock.
+tunnel_up_until() {
+  reset
+  echo 1 > "$tmp/booted"
+  : > "$data/wg0.conf"
+  echo wg0 > "$tmp/links"
+  echo "$1" > "$tmp/stops-needed"
+  printf '#!/bin/sh\n[ "$*" != "show interfaces" ] || cat "$WGKSU_TEST_ROOT/links"\n' > "$data/wg"
+  chmod 755 "$data/wg"
+  cat > "$data/wgksu" <<'EOF'
+#!/bin/sh
+echo "wgksu $*" >> "$WGKSU_TEST_ROOT/calls"
+[ "$1" = stop ] || exit 0
+[ "$(grep -c '^wgksu stop$' "$WGKSU_TEST_ROOT/calls")" -lt "$(cat "$WGKSU_TEST_ROOT/stops-needed")" ] ||
+  : > "$WGKSU_TEST_ROOT/links"
+EOF
+}
+
+echo "A tunnel that is still up keeps the CLI until the job has stopped it"
+tunnel_up_until 3
+cat > "$tmp/on-sleep" <<'EOF'
+#!/bin/sh
+[ -e "$WGKSU_TEST_ROOT/data/wgksu" ] && [ -d "$WGKSU_TEST_ROOT/data/run" ] || echo gone > "$WGKSU_TEST_ROOT/cli-gone"
+EOF
+chmod 755 "$tmp/on-sleep"
+run_uninstall
+[ ! -e "$tmp/cli-gone" ] || fail "removed the CLI while a tunnel was up"
+[ "$(grep -c '^wgksu stop$' "$tmp/calls")" = 3 ] || fail "did not retry the stop until the tunnel was down"
+for name in run wgksu wg .uninstall-pending; do [ ! -e "$data/$name" ] || fail "retained $name once the tunnel was down"; done
+[ -e "$data/wg0.conf" ] || fail "removed the user's wg0.conf"
+expect_restored
+
+echo "If the tunnel never stops, the job ends and keeps the CLI to stop it by hand"
+tunnel_up_until 99
+run_uninstall
+[ "$(cat "$tmp/job-rc")" = 1 ] || fail "claimed success with a tunnel still up"
+[ -e "$data/wgksu" ] && [ -d "$data/run" ] && [ -e "$data/.uninstall-pending" ] || fail "removed the CLI of a running tunnel"
+[ "$(wc -l < "$tmp/sleeps")" = 12 ] || fail "retries are not bounded"
+[ "$(cat "$tmp/global.private_dns_mode")" = off ] || fail "changed settings under a running tunnel"
+
+echo "A reinstall while the job waits keeps the new files"
+tunnel_up_until 99
+cat > "$tmp/on-sleep" <<'EOF'
+#!/bin/sh
+rm -f "$WGKSU_TEST_ROOT/data/.uninstall-pending"
+echo new > "$WGKSU_TEST_ROOT/data/wgksu"
+EOF
+chmod 755 "$tmp/on-sleep"
+run_uninstall
+[ "$(cat "$tmp/job-rc")" = 0 ] || fail "job failed after a reinstall"
+[ "$(cat "$data/wgksu")" = new ] && [ -d "$data/run" ] || fail "removed files of the reinstalled module"
+[ -e "$tmp/companion" ] || fail "removed the companion of a reinstalled module"
+grep -Fq 'rm -f "$wg_data/.uninstall-pending"' "$repo_dir/customize.sh" || fail "an install does not stop the job"
 echo 'uninstall cleanup tests passed'

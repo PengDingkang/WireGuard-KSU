@@ -87,6 +87,9 @@ if [ ! -d "$wg_data" ]; then
   set_perm "$wg_data" 0 0 0700
 fi
 printf '%s\n' "$root_framework" > "$wg_data/root_framework" || abort "! $install_error_framework_save"
+# A live uninstall that could not stop a tunnel left a job that removes the
+# CLI and runtime state once the tunnel is down. This install keeps them.
+rm -f "$wg_data/.uninstall-pending"
 
 # generate initial config with keypair if no configs exist
 if ! ls "$wg_data"/wg*.conf >/dev/null 2>&1; then

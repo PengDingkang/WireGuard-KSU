@@ -78,6 +78,15 @@ detach_process_cgroup() {
   done
 }
 
+# A daemon outlives whatever started it. ksud runs an install with
+# TMPDIR=/dev/tmp and removes that directory at the end. mksh then fails
+# every later here-document, so the supervisor saw no tunnel and exited.
+use_own_tmpdir() {
+  ensure_run_dir
+  TMPDIR="$wg_data/run"
+  export TMPDIR
+}
+
 # Per-interface settings are still <kind>.<iface>. These names would collide
 # with a config file or an Auto-Tunnel SSID list.
 reserved_iface_name() {
@@ -824,8 +833,8 @@ record_endpoint_route() {
   grep -Fxq "$1 $2" "$3" 2>/dev/null || printf '%s %s\n' "$1" "$2" >> "$3"
 }
 
-# The lifecycle lock serializes these references across tunnels. Only live
-# journals count, never .tmp, .changed, legacy locks or endpoint-routes.conf.
+# The lifecycle lock serializes these references across tunnels. Only the
+# journals of running tunnels count.
 endpoint_route_referenced_elsewhere() {
   er_family="$1"; er_addr="$2"; er_exclude="${3:-}"
   for er_conf in "$wg_data"/*.conf; do
@@ -865,10 +874,14 @@ route_matches_underlay() {
   '
 }
 
-# Releases that did not tag their pins did not record Address either. A live
-# tunnel without that record was started by one of them, before an upgrade.
-started_by_old_release() {
-  [ ! -f "$wg_data/run/addr.$1" ] && iface_is_wg "$1"
+# Releases that did not tag their pins did not record Address either, so a
+# route journal without that record was written by one of them. That holds
+# for a live tunnel started before an upgrade, for one whose link vanished
+# since, and for its journal when that name starts again: a start records
+# Address only after its pins, and its rollback keeps a record from an
+# earlier boot.
+old_release_journal() {
+  [ ! -f "$wg_data/run/addr.$1" ] && [ -f "$(endpoint_routes_file "$1")" ]
 }
 
 # An untagged pin of such a tunnel: in its journal, and not a route through
@@ -885,7 +898,23 @@ legacy_endpoint_pin() {
   '
 }
 
-# $3 is 1 if the journal belongs to a tunnel started by an old release.
+# Such a pin of another live tunnel ($1 excluded). That tunnel's next repair
+# takes it over; a tunnel that shares the endpoint does so at once. Then it
+# records the pin, and stopping the old tunnel no longer deletes it.
+legacy_pin_of_live_tunnel() {
+  case " $4 " in "  "|*" proto "*) return 1 ;; esac
+  for lpl_conf in "$wg_data"/*.conf; do
+    [ -f "$lpl_conf" ] || continue
+    lpl_iface=${lpl_conf##*/}; lpl_iface=${lpl_iface%.conf}
+    [ "$lpl_iface" != "$1" ] || continue
+    old_release_journal "$lpl_iface" || continue
+    legacy_endpoint_pin "$(endpoint_routes_file "$lpl_iface")" "$2" "$3" "$4" || continue
+    iface_running "$lpl_iface" && return 0
+  done
+  return 1
+}
+
+# $3 is 1 if an old release wrote the journal (old_release_journal).
 delete_stale_endpoint_routes() (
   old_routes="$1"
   [ -f "$old_routes" ] || return 0
@@ -939,8 +968,9 @@ add_endpoint_route() {
   # Take over a pin from before an upgrade, even if it is still correct:
   # tagged, it follows the network and is removed like any other.
   legacy_pin=0
-  if started_by_old_release "$iface" &&
-      legacy_endpoint_pin "$(endpoint_routes_file "$iface")" "$family" "$endpoint_addr" "$current"; then
+  if { old_release_journal "$iface" &&
+      legacy_endpoint_pin "$(endpoint_routes_file "$iface")" "$family" "$endpoint_addr" "$current"; } ||
+      legacy_pin_of_live_tunnel "$iface" "$family" "$endpoint_addr" "$current"; then
     legacy_pin=1
   fi
   if [ "$legacy_pin" = 0 ] && [ -n "$current" ] && route_matches_underlay "$current" "$via" "$dev" "$prefix"; then
@@ -1059,10 +1089,11 @@ refresh_endpoint_routes() {
   conf="$1"
   iface="$2"
   old_routes=$(endpoint_routes_file "$iface")
-  new_routes="${old_routes}.tmp"
+  # Not next to the journals: "wg0.tmp" can be another tunnel's name.
+  new_routes="$wg_data/run/.routes-new.$iface"
   acquire_endpoint_routes_lock "$iface" || return
 
-  mkdir -p "$wg_data"
+  ensure_run_dir
   : > "$new_routes"
 
   if [ "${3:-}" = startup ]; then
@@ -1079,7 +1110,7 @@ refresh_endpoint_routes() {
     if [ -s "$new_routes" ]; then
       previous_routes="$old_routes"
       [ -e "$previous_routes" ] || previous_routes=/dev/null
-      merged_routes="${old_routes}.merge.tmp"
+      merged_routes="$wg_data/run/.routes-merge.$iface"
       if ! awk 'NF && !seen[$0]++' "$previous_routes" "$new_routes" > "$merged_routes" ||
           ! mv "$merged_routes" "$old_routes"; then
         wg_log "$iface" "failed to save partial endpoint routes"
@@ -1092,7 +1123,7 @@ refresh_endpoint_routes() {
   fi
 
   old_release=0
-  ! started_by_old_release "$iface" || old_release=1
+  ! old_release_journal "$iface" || old_release=1
   delete_stale_endpoint_routes "$old_routes" "$new_routes" "$old_release"
   if ! mv "$new_routes" "$old_routes"; then
     wg_log "$iface" "failed to save endpoint routes"
@@ -1124,9 +1155,8 @@ repair_endpoint_routes_locked() {
     iface_running "$iface" || continue
     repair_iface_addresses "$iface" || { repair_system_status=1; continue; }
 
-    old_routes=$(endpoint_routes_file "$iface")
-    changed_marker="${old_routes}.changed.$$"
-    missing_marker="${old_routes}.missing.$$"
+    changed_marker="$wg_data/run/.routes-changed.$iface.$$"
+    missing_marker="$wg_data/run/.routes-missing.$iface.$$"
     rm -f "$changed_marker" "$missing_marker"
 
     # Pin every live endpoint before restoring routes that could otherwise
@@ -1262,18 +1292,36 @@ EOF
 
 # Keep Android in charge of forwarded traffic unless a downstream is explicitly
 # shared. On IPv6, also skip clatd/IMS sockets marked protectedFromVpn by netd.
-has_policy_rule() {
+# A delete compares only the selectors it names, and the kernel removes the
+# first rule that has them; the legacy delete names no iif. Exit 0 if our
+# rule is that first rule, 1 if there is no such rule of ours, and 2 if the
+# delete would remove another pref 1 rule in front of it.
+policy_rule_state() {
   ip "-$1" rule show 2>/dev/null | awk -v family="$1" -v legacy="${2:-0}" '
-    $1=="1:" && $2=="from" && $3=="all" && $(NF-1)=="lookup" && $NF=="main" {
-      i=4
-      if (family==6 && $i=="fwmark" && $(i+1)~/^(0|0x0)\/0x20000$/) i+=2
-      if (!legacy && $i=="iif" && $(i+1)=="lo") i+=2
-      if (family==6 && i==6 && !legacy && $4=="iif" &&
-          $i=="fwmark" && $(i+1)~/^(0|0x0)\/0x20000$/) i+=2
-      if (i==NF-1 && i==4+(family==6 ? 2 : 0)+(legacy ? 0 : 2)) found=1
+    $1 == "1:" {
+      table = ""; iif = ""; mark = ""; mask = ""
+      for (i = 2; i < NF; i++) {
+        if ($i == "lookup") table = $(i + 1)
+        else if ($i == "iif") iif = $(i + 1)
+        else if ($i == "fwmark") {
+          s = index($(i + 1), "/")
+          mark = s ? substr($(i + 1), 1, s - 1) : $(i + 1)
+          mask = s ? substr($(i + 1), s + 1) : ""
+        }
+      }
+      if (table != "main" || (family == 6 && mask != "0x20000") || (!legacy && iif != "lo")) next
+      ours = $2 == "from" && $3 == "all" && $(NF - 1) == "lookup" && $NF == "main" &&
+        NF == 5 + (family == 6 ? 2 : 0) + (legacy ? 0 : 2) &&
+        (family == 6 ? mark ~ /^(0|0x0)$/ : mark == "") && (!legacy || iif == "")
+      if (!matched++) first = ours
+      if (ours) found = 1
     }
-    END { exit !found }
+    END { exit found ? (first ? 0 : 2) : 1 }
   '
+}
+
+has_policy_rule() {
+  policy_rule_state "$@" || [ "$?" = 2 ]
 }
 
 change_policy_rule() {
@@ -1286,7 +1334,22 @@ change_policy_rule() {
 
 remove_policy_rule() {
   remove_tries=0
-  while has_policy_rule "$1" "${2:-0}"; do
+  remove_kept="$wg_data/run/policy-kept.$1.${2:-0}"
+  while :; do
+    remove_state=0
+    policy_rule_state "$1" "${2:-0}" || remove_state=$?
+    case "$remove_state" in
+      1) [ ! -e "$remove_kept" ] || rm -f "$remove_kept"; return 0 ;;
+      2)
+        # Leave ours rather than remove someone else's rule. Log it once.
+        [ ! -e "$remove_kept" ] || return 0
+        remove_what="our rule with iif lo"
+        [ "${2:-0}" = 0 ] || remove_what="the old rule without iif"
+        wg_log policy "IPv$1: left $remove_what at pref 1: deleting it would remove another pref 1 rule in front of it"
+        ensure_run_dir
+        : > "$remove_kept"
+        return 0 ;;
+    esac
     [ "$remove_tries" -lt 10 ] || return 1
     change_policy_rule "$1" del "${2:-0}" || return 1
     remove_tries=$((remove_tries + 1))
@@ -1344,13 +1407,15 @@ any_full_tunnel() {
 sync_policy_rules() {
   policy_status=0
   for policy_family in 4 6; do
-    # Remove the old unscoped selector before adding the new one: a delete
-    # without an iif could otherwise match the new rule as well.
-    remove_policy_rule "$policy_family" 1 || policy_status=1
     if any_running_uses_family "$policy_family"; then
+      # Remove the old unscoped selector before adding the new one: a delete
+      # without an iif could otherwise match the new rule as well.
+      remove_policy_rule "$policy_family" 1 || policy_status=1
       ensure_policy_rule "$policy_family" || policy_status=1
     else
+      # Ours first: it can be the rule that stands in front of the old one.
       remove_policy_rule "$policy_family" || policy_status=1
+      remove_policy_rule "$policy_family" 1 || policy_status=1
     fi
   done
   return "$policy_status"
@@ -1738,11 +1803,13 @@ iface_first_ip6() {
 is_pinned_endpoint_ip() {
   chk_family="$1"
   chk_ip="$2"
-  for ep_file in "$wg_data"/endpoint-routes.*; do
+  # Read the journals by tunnel name. A glob would also catch other files,
+  # and could skip the journal of a tunnel named like one of them.
+  for chk_conf in "$wg_data"/*.conf; do
+    [ -f "$chk_conf" ] || continue
+    chk_iface=${chk_conf##*/}; chk_iface=${chk_iface%.conf}
+    ep_file=$(endpoint_routes_file "$chk_iface")
     [ -f "$ep_file" ] || continue
-    case "$ep_file" in
-      *.lock*|*.tmp|*.changed.*|*.missing.*) continue ;;
-    esac
     while read -r ep_family ep_address; do
       if [ "$ep_family" = "$chk_family" ] && dns_lists_equal "$ep_address" "$chk_ip"; then return 0; fi
     done < "$ep_file"
@@ -3281,7 +3348,10 @@ rollback_iface_setup() {
   [ "$start_routes_pinned" = 0 ] || rm -f "$(endpoint_routes_file "$1")"
   delete_stale_endpoint_routes "$start_route_changes" /dev/null
   rm -f "$start_route_changes"
-  rm -f "$wg_data/run/mtu.$1" "$wg_data/run/dns.$1" "$wg_data/run/addr.$1"
+  rm -f "$wg_data/run/mtu.$1" "$wg_data/run/dns.$1"
+  # Keep an Address record from an earlier boot: it shows that the journal
+  # left from then is not an old release's (old_release_journal).
+  [ "${start_addr_saved:-1}" = 0 ] || rm -f "$wg_data/run/addr.$1"
   # Leave the incomplete marker if the link couldn't be deleted.
   ip link show "$1" >/dev/null 2>&1 || rm -f "$wg_data/.starting.$1"
   configuring_iface=""
@@ -3510,7 +3580,7 @@ wg_up_locked() {
     # Never take over/delete an unrelated interface with the same name.
     if ! iface_is_wg "$iface"; then
       wg_log "$iface" "cannot start: name already in use by a non-WireGuard link"
-      echo "$msg_error_interface_create" >&2
+      printf '%s%s\n' "$msg_error_name_in_use" "$iface" >&2
       return 1
     fi
     if iface_running "$iface"; then
@@ -3618,6 +3688,7 @@ wg_up_locked() {
 
   start_route_changes="${tmpconf}.added"
   start_routes_pinned=0
+  start_addr_saved=0
   start_dns_touched=0
   start_network_touched=0
   if ! WG_ENDPOINT_RESOLUTION_RETRIES=0 "$WG" setconf "$iface" "$tmpconf" 2>>"$log_file"; then
@@ -3642,6 +3713,8 @@ wg_up_locked() {
     return 1
   fi
 
+  # Writing replaces any earlier record, so from here a rollback removes it.
+  start_addr_saved=1
   if ! printf '%s\n' "$address" > "$wg_data/run/addr.$iface"; then
     rollback_iface_setup "$iface" "Address snapshot"
     return 1
@@ -3771,10 +3844,13 @@ wg_down() {
 wg_down_locked() {
   load_status_strings
   iface="$1"
+  # Before the Address record goes, also for a link that has vanished.
+  old_release=0
+  ! old_release_journal "$iface" || old_release=1
 
   if ! ip link show "$iface" >/dev/null 2>&1; then
     rm -f "$wg_data/run/dns.${iface}" "$wg_data/run/mtu.${iface}" "$wg_data/run/addr.${iface}" "$wg_data/.starting.$iface" "$wg_data/.allowed-route-errors.$iface"
-    [ ! -f "$(endpoint_routes_file "$iface")" ] || remove_endpoint_routes "$iface"
+    [ ! -f "$(endpoint_routes_file "$iface")" ] || remove_endpoint_routes "$iface" "$old_release"
     sync_policy_rules
     sync_mss_clamping
     sync_stopped_network "$iface" || return 1
@@ -3786,8 +3862,6 @@ wg_down_locked() {
     wg_log "$iface" "refusing to remove a non-WireGuard link"
     return 1
   fi
-  old_release=0
-  ! started_by_old_release "$iface" || old_release=1
   ip link del "$iface" 2>>"$log_file" || return 1
   iface_cache_valid=0
   rm -f "$wg_data/run/dns.${iface}" "$wg_data/run/mtu.${iface}" "$wg_data/run/addr.${iface}" "$wg_data/.starting.$iface" "$wg_data/.allowed-route-errors.$iface"
@@ -4289,10 +4363,28 @@ underlay_dns_servers() {
   '
 }
 
+# No WGKSU_ENDPOINT_DNS chain or jump is left in table $2 of $1. A table
+# this kernel does not have (IPv6 nat on some devices) cannot hold one either.
+# Any other failed listing, e.g. an xtables lock timeout, proves nothing.
+endpoint_dns_xt_clean() {
+  if ! edx_rules=$("$1" -w 3 -t "$2" -S 2>&1); then
+    case "$2:$edx_rules" in
+      nat:*"Table does not exist"*|nat:*"table "*" does not exist"*|nat:*"Protocol not supported"*) return 0 ;;
+    esac
+    return 1
+  fi
+  case "$edx_rules" in *WGKSU_ENDPOINT_DNS*) return 1 ;; esac
+  return 0
+}
+
 # Only strict lookups touch xtables. A stale journal (including one from
 # a previous version) is the only reason to take the xtables lock on repair.
+# A journal is removed only once its rules are verifiably gone. Otherwise it
+# keeps the supervisor's recovery pass running, which retries the cleanup.
 cleanup_endpoint_dns_bypass() (
+  failed=0
   need_xt=0
+  kept="|"
   for state_file in "$wg_data"/.endpoint-dns-route.*; do
     [ -f "$state_file" ] || continue
     IFS='|' read -r mode epoch < "$state_file" || mode=legacy
@@ -4303,29 +4395,93 @@ cleanup_endpoint_dns_bypass() (
           continue
         fi ;;
     esac
-    restore_endpoint_dns_routes "$state_file"
-    if [ "$mode" = root ]; then rm -f "$state_file"; else need_xt=1; fi
+    routes_ok=1
+    restore_endpoint_dns_routes "$state_file" || routes_ok=0
+    if [ "$routes_ok" = 0 ]; then
+      failed=1
+      kept="$kept$state_file|"
+    fi
+    if [ "$mode" = root ]; then
+      [ "$routes_ok" = 0 ] || rm -f "$state_file"
+    else
+      need_xt=1
+    fi
   done
-  [ "$need_xt" = 1 ] || return 0
+  [ "$need_xt" = 1 ] || return "$failed"
+  xt_clean=1
   for xt in iptables ip6tables; do
     command -v "$xt" >/dev/null 2>&1 || continue
-    while "$xt" -w 3 -t nat -D OUTPUT -j WGKSU_ENDPOINT_DNS 2>/dev/null; do :; done
-    while "$xt" -w 3 -t filter -D OUTPUT -j WGKSU_ENDPOINT_DNS 2>/dev/null; do :; done
-    "$xt" -w 3 -t nat -F WGKSU_ENDPOINT_DNS 2>/dev/null || true
-    "$xt" -w 3 -t nat -X WGKSU_ENDPOINT_DNS 2>/dev/null || true
-    "$xt" -w 3 -t filter -F WGKSU_ENDPOINT_DNS 2>/dev/null || true
-    "$xt" -w 3 -t filter -X WGKSU_ENDPOINT_DNS 2>/dev/null || true
+    for table in nat filter; do
+      tries=0
+      while [ "$tries" -lt 10 ] && "$xt" -w 3 -t "$table" -D OUTPUT -j WGKSU_ENDPOINT_DNS 2>/dev/null; do
+        tries=$((tries + 1))
+      done
+      "$xt" -w 3 -t "$table" -F WGKSU_ENDPOINT_DNS 2>/dev/null || true
+      "$xt" -w 3 -t "$table" -X WGKSU_ENDPOINT_DNS 2>/dev/null || true
+      endpoint_dns_xt_clean "$xt" "$table" || xt_clean=0
+    done
   done
-  rm -f "$wg_data"/.endpoint-dns-route.*
+  if [ "$xt_clean" = 0 ]; then
+    wg_log dns "physical resolver bypass is still installed; will retry"
+    return 1
+  fi
+  for state_file in "$wg_data"/.endpoint-dns-route.*; do
+    case "$kept" in *"|$state_file|"*) continue ;; esac
+    rm -f "$state_file"
+  done
+  return "$failed"
+)
+
+# A root-only exception for the physical resolver. `iif lo` keeps forwarded
+# packets, which are also routed as uid 0, on Android's tethering rules.
+# Journals of earlier builds name rules without it ($5 = legacy).
+underlay_dns_rule() {
+  if [ "${5:-}" = legacy ]; then
+    ip "-$2" rule "$1" pref 0 uidrange 0-0 to "$3" lookup "$4"
+  else
+    ip "-$2" rule "$1" pref 0 uidrange 0-0 iif lo to "$3" lookup "$4"
+  fi
+}
+
+# Delete the exception; succeed only once no such rule is left. An unreadable
+# rule list is no proof, so the caller keeps its journal and retries later.
+remove_underlay_dns_rule() (
+  want_lo=1
+  [ "${4:-}" != legacy ] || want_lo=0
+  tries=0
+  while :; do
+    underlay_dns_rule del "$1" "$2" "$3" "${4:-}" 2>/dev/null || :
+    rules=$(ip "-$1" rule show 2>/dev/null) || return 1
+    left=0
+    for dst in $(printf '%s\n' "$rules" | awk -v table="$3" -v lo="$want_lo" '
+        $1=="0:" && $(NF-1)=="lookup" && $NF==table {
+          dst=""; uid=0; iif=0
+          for (i=2; i<NF; i++) {
+            if ($i=="to") dst=$(i+1)
+            if ($i=="uidrange" && $(i+1)=="0-0") uid=1
+            if ($i=="iif" && $(i+1)=="lo") iif=1
+          }
+          if (uid && iif==lo && dst!="") print dst
+        }'); do
+      ! dns_lists_equal "${dst%/*}" "${2%/*}" || left=1
+    done
+    [ "$left" = 1 ] || return 0
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || return 1
+  done
 )
 
 restore_endpoint_dns_routes() {
   state_file="${1:-}"
   [ -f "$state_file" ] || return 0
+  rer_status=0
   while IFS='|' read -r family server old_route; do
     case "$family" in
+      uidlo4|uidlo6)
+        remove_underlay_dns_rule "${family#uidlo}" "$server" "$old_route" || rer_status=1
+        continue ;;
       uid4|uid6)
-        ip "-${family#uid}" rule del pref 0 uidrange 0-0 to "$server" lookup "$old_route" 2>/dev/null || true
+        remove_underlay_dns_rule "${family#uid}" "$server" "$old_route" legacy || rer_status=1
         continue ;;
       # Recover the former, system-wide host route if the worker came from
       # a previous build. New lookups never modify a route in table main.
@@ -4344,6 +4500,7 @@ restore_endpoint_dns_routes() {
     [ "$family" = 4 ] || ip -6 route del "$server/$prefix" 2>/dev/null || true
     ip "-$family" route replace "$server/$prefix" "$@" 2>/dev/null || true
   done < "$state_file"
+  return "$rer_status"
 }
 
 # On both paths, use the physical network only for root's explicit resolver
@@ -4352,10 +4509,10 @@ resolve_host_via_underlay() (
   host="$1"
   mode="${2:-strict}"
   overall_deadline=$(($(date +%s) + 5))
-  cleanup_endpoint_dns_bypass
+  cleanup_endpoint_dns_bypass || :
   boot=$(cat /proc/sys/kernel/random/boot_id) || return 1
   route_state=$(mktemp "$wg_data/.endpoint-dns-route.XXXXXX") || return 1
-  trap cleanup_endpoint_dns_bypass EXIT
+  trap 'cleanup_endpoint_dns_bypass || :' EXIT
   trap 'exit 1' HUP INT TERM
   printf '%s|%s\n' "$mode" "$boot" > "$route_state" || return 1
   # Which address families can reach an endpoint is independent of the
@@ -4376,17 +4533,16 @@ resolve_host_via_underlay() (
     # Pref 0 follows the kernel's local rule but precedes our pref 1
     # main-table rule. Equal priority 1 would put us behind that rule.
     # A kernel/ip without uidrange support must not fall back to a global
-    # exception. Remember the selector for recovery if this worker dies.
+    # exception. Journal the selector before adding the rule: a worker
+    # killed in between leaves at most a line for a rule that does not
+    # exist, and deleting that is harmless.
     # get_android_default_table may fall back to an interface name (wlan0),
     # which is not a valid route table.  A UID exception is safe only when an
     # actual netd table was identified from ip rules.
     underlay_table=$(get_android_rule_table "$family") || continue
     case "$underlay_table" in ''|main|local|default|*[!a-zA-Z0-9_.-]*) continue ;; esac
-    ip "-$family" rule add pref 0 uidrange 0-0 to "$server/$prefix" lookup "$underlay_table" 2>/dev/null || continue
-    if ! printf 'uid%s|%s/%s|%s\n' "$family" "$server" "$prefix" "$underlay_table" >> "$route_state"; then
-      ip "-$family" rule del pref 0 uidrange 0-0 to "$server/$prefix" lookup "$underlay_table" 2>/dev/null
-      return 1
-    fi
+    printf 'uidlo%s|%s/%s|%s\n' "$family" "$server" "$prefix" "$underlay_table" >> "$route_state" || return 1
+    underlay_dns_rule add "$family" "$server/$prefix" "$underlay_table" 2>/dev/null || continue
 
     # ACCEPT in nat is intentional: RETURN would fall through to our DNAT.
     tables=""
@@ -4881,38 +5037,39 @@ detect_network_state() {
   unset state_snapshot
 }
 
+# WifiConfigStore.xml keeps the exact names. "cmd wifi list-networks" pads
+# each to 32 UTF-16 units, so a trailing space can't be told from padding.
+wifi_config_stores="/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml /data/misc/wifi/WifiConfigStore.xml"
+
 list_saved_wifi_ssids() {
   found_ssids=""
-  if command -v cmd >/dev/null 2>&1; then
-    # AOSP uses "%-12d %-32s %-4s"; the heading is not column-aligned.
-    # UTF-8 SSIDs fit in 32 bytes. Extra Java padding for multibyte names
-    # and the entire (possibly multiword) security column are discarded.
-    found_ssids=$(cmd wifi list-networks 2>/dev/null | LC_ALL=C awk '
-      /^[[:space:]]*[0-9]+[[:space:]]+/ {
-        name = substr($0, 14, 32)
-        sub(/ +$/, "", name)
-        if (name != "" && name != "<unknown ssid>") print name
+  for store in $wifi_config_stores; do
+    [ -r "$store" ] || continue
+    found_ssids=$(awk '
+      /<string name="SSID">/ {
+        line = $0
+        sub(/^.*<string name="SSID">/, "", line)
+        sub(/<\/string>.*$/, "", line)
+        gsub(/&quot;/, "\"", line)
+        gsub(/&amp;/, "\\&", line)
+        gsub(/&lt;/, "<", line)
+        gsub(/&gt;/, ">", line)
+        gsub(/^"|"$/, "", line)
+        if (line != "") print line
       }
-    ')
-  fi
-  if [ -z "$found_ssids" ]; then
-    for store in /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml /data/misc/wifi/WifiConfigStore.xml; do
-      [ -r "$store" ] || continue
-      found_ssids=$(awk '
-        /<string name="SSID">/ {
-          line = $0
-          sub(/^.*<string name="SSID">/, "", line)
-          sub(/<\/string>.*$/, "", line)
-          gsub(/&quot;/, "\"", line)
-          gsub(/&amp;/, "\\&", line)
-          gsub(/&lt;/, "<", line)
-          gsub(/&gt;/, ">", line)
-          gsub(/^"|"$/, "", line)
-          if (line != "") print line
-        }
-      ' "$store" 2>/dev/null)
-      [ -n "$found_ssids" ] && break
-    done
+    ' "$store" 2>/dev/null)
+    [ -n "$found_ssids" ] && break
+  done
+  if [ -z "$found_ssids" ] && command -v cmd >/dev/null 2>&1; then
+    # AOSP uses "%-12d %-32s %-4s"; the heading is not column-aligned.
+    # A UTF-8 SSID fits in the 32 bytes from byte 14. Cut bytes: the awk of
+    # Android 15+ counts characters. Other SSIDs print as up to 64 hex
+    # digits, and a long one runs past the column.
+    found_ssids=$(cmd wifi list-networks 2>/dev/null | grep -E '^ *[0-9]+ ' | {
+      networks=$(cat)
+      printf '%s\n' "$networks" | grep -Ev '^ *[0-9]+ +[0-9A-Fa-f]{33,64} ' | cut -b 14-45 | sed 's/ *$//'
+      printf '%s\n' "$networks" | sed -En 's/^ *[0-9]+ +([0-9A-Fa-f]{33,64}) .*$/\1/p'
+    } | grep -Fvx -e '' -e '<unknown ssid>')
   fi
   if [ -n "$found_ssids" ]; then
     printf '%s\n' "$found_ssids" | awk '!seen[$0]++'
@@ -5687,6 +5844,7 @@ cleanup_auto_tunnel_watch() {
 
 auto_tunnel_watch() {
   detach_process_cgroup
+  use_own_tmpdir
   iface_cache_enabled=1
   mkdir -p "$wg_data"
   daemon_claim_pidfile "$autotunnel_pid_file" auto-tunnel-watch || return 0
@@ -6909,6 +7067,7 @@ cleanup_notif_watch() {
 # nothing while idle; status refreshes belong to the supervisor.
 notif_watch() {
   detach_process_cgroup
+  use_own_tmpdir
   notif_inotifyd_available || return 0
   mkdir -p "$wg_data"
   daemon_claim_pidfile "$notif_pid_file" notif-watch || return 0
